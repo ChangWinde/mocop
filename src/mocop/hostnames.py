@@ -22,6 +22,20 @@ _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
 # Host/Origin instead, so pinning these names closes the rebinding bypass.
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 _WILDCARD_BIND_HOSTS = frozenset({"", "0.0.0.0", "::"})
+# A wildcard listener is reached locally over the loopback of its family.
+_WILDCARD_LOOPBACK = {"0.0.0.0": "127.0.0.1", "::": "::1"}
+
+
+def local_connect_host(bind_host: str) -> str:
+    """The address a client on this host connects to for ``bind_host``."""
+    return _WILDCARD_LOOPBACK.get(bind_host, bind_host)
+
+
+def local_base_url(bind_host: str, port: int) -> str:
+    """The ``http://host:port`` base URL that reaches ``bind_host`` locally."""
+    host = local_connect_host(bind_host)
+    authority = f"[{host.replace('%', '%25')}]" if ":" in host else host
+    return f"http://{authority}:{port}"
 
 
 def trusted_web_policy(

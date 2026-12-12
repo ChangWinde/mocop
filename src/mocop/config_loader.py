@@ -101,19 +101,21 @@ _OPTIONAL_KEYS = {
     "ssh_discovery",
     "updates",
 }
-_THRESHOLD_KEYS = {
-    "cpu_warning_pct",
-    "memory_warning_pct",
-    "swap_warning_pct",
-    "disk_warning_pct",
-    "disk_min_free_gib",
-    "psi_memory_some_pct",
-    "psi_io_some_pct",
-    "gpu_temperature_warning_c",
-    "gpu_busy_pct",
-    "gpu_memory_warning_pct",
-    "gpu_idle_memory_pct",
+# Upper bound of each threshold, global or scoped; every lower bound is 0.
+_THRESHOLD_MAXIMUMS: dict[str, int] = {
+    "cpu_warning_pct": 100,
+    "memory_warning_pct": 100,
+    "swap_warning_pct": 100,
+    "disk_warning_pct": 100,
+    "disk_min_free_gib": 1_048_576,
+    "psi_memory_some_pct": 100,
+    "psi_io_some_pct": 100,
+    "gpu_temperature_warning_c": 150,
+    "gpu_busy_pct": 100,
+    "gpu_memory_warning_pct": 100,
+    "gpu_idle_memory_pct": 100,
 }
+_THRESHOLD_KEYS = _THRESHOLD_MAXIMUMS.keys()
 _INCIDENT_KEYS = {
     "resource_open_cycles",
     "recovery_cycles",
@@ -192,6 +194,15 @@ def _utc_timestamp(value: object, label: str) -> datetime:
         raise ConfigError(f"{label} must be a valid UTC timestamp") from exc
 
 
+def _threshold_value(section: str, name: str, value: object) -> float:
+    maximum = _THRESHOLD_MAXIMUMS[name]
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ConfigError(f"{section}.{name} must be a number")
+    if not 0 <= value <= maximum:
+        raise ConfigError(f"{section}.{name} must be between 0 and {maximum}")
+    return float(value)
+
+
 def _incident_scope_override(raw: object, label: str) -> IncidentScopeOverrideConfig:
     if not isinstance(raw, dict) or not set(raw) <= _INCIDENT_SCOPE_OVERRIDE_KEYS:
         raise ConfigError(f"{label} has an invalid schema")
@@ -203,18 +214,10 @@ def _incident_scope_override(raw: object, label: str) -> IncidentScopeOverrideCo
     unknown = sorted(raw_thresholds.keys() - _THRESHOLD_KEYS)
     if unknown:
         raise ConfigError(f"unknown {label}.thresholds keys: {', '.join(unknown)}")
-    thresholds: list[tuple[str, float]] = []
-    for name, value in raw_thresholds.items():
-        maximum = 150 if name == "gpu_temperature_warning_c" else 100
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not 0 <= value <= maximum
-        ):
-            raise ConfigError(
-                f"{label}.thresholds.{name} must be between 0 and {maximum}"
-            )
-        thresholds.append((name, float(value)))
+    thresholds = [
+        (name, _threshold_value(f"{label}.thresholds", name, value))
+        for name, value in raw_thresholds.items()
+    ]
     raw_mounts = raw.get("exclude_disk_mounts", [])
     if (
         not isinstance(raw_mounts, list)
@@ -427,12 +430,16 @@ def _policies(data: dict[str, Any]) -> tuple[SshDiscoveryConfig, UpdatesConfig]:
         updates = parse_updates_config(data.get("updates", {}))
     except UpdatesPolicyError as exc:
         raise ConfigError(str(exc)) from exc
-    if (
-        not isinstance(data["listen_host"], str)
-        or normalize_web_hostname(data["listen_host"]) is None
-    ):
-        raise ConfigError("listen_host must be a valid hostname or IP literal")
     return ssh_discovery, updates
+
+
+def _listen_host(data: dict[str, Any]) -> str:
+    """The canonical bind hostname: the bind call and the local client URL
+    take ``::1``, never the bracketed ``[::1]`` authority spelling."""
+    hostname = normalize_web_hostname(data["listen_host"])
+    if hostname is None:
+        raise ConfigError("listen_host must be a valid hostname or IP literal")
+    return hostname
 
 
 def _host_lists(data: dict[str, Any]) -> tuple[tuple[str, ...], frozenset[str]]:
@@ -536,27 +543,13 @@ def _thresholds(data: dict[str, Any]) -> ThresholdConfig:
     if unknown_thresholds:
         raise ConfigError(f"unknown threshold keys: {', '.join(unknown_thresholds)}")
     defaults = ThresholdConfig()
-
-    def threshold(name: str, maximum: float = 100) -> float:
-        value = threshold_data.get(name, getattr(defaults, name))
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ConfigError(f"thresholds.{name} must be a number")
-        if not 0 <= value <= maximum:
-            raise ConfigError(f"thresholds.{name} must be between 0 and {maximum}")
-        return float(value)
-
     return ThresholdConfig(
-        cpu_warning_pct=threshold("cpu_warning_pct"),
-        memory_warning_pct=threshold("memory_warning_pct"),
-        swap_warning_pct=threshold("swap_warning_pct"),
-        disk_warning_pct=threshold("disk_warning_pct"),
-        disk_min_free_gib=threshold("disk_min_free_gib", 1_048_576),
-        psi_memory_some_pct=threshold("psi_memory_some_pct"),
-        psi_io_some_pct=threshold("psi_io_some_pct"),
-        gpu_temperature_warning_c=threshold("gpu_temperature_warning_c", 150),
-        gpu_busy_pct=threshold("gpu_busy_pct"),
-        gpu_memory_warning_pct=threshold("gpu_memory_warning_pct"),
-        gpu_idle_memory_pct=threshold("gpu_idle_memory_pct"),
+        **{
+            name: _threshold_value(
+                "thresholds", name, threshold_data.get(name, getattr(defaults, name))
+            )
+            for name in _THRESHOLD_MAXIMUMS
+        }
     )
 
 
@@ -1031,7 +1024,7 @@ def _parse_config_bytes(content: bytes, config_path: Path) -> MonitorConfig:
         connect_timeout_seconds=connect_timeout,
         max_output_bytes=max_output_bytes,
         max_workers=max_workers,
-        listen_host=data["listen_host"].strip(),
+        listen_host=_listen_host(data),
         listen_port=listen_port,
         authentication=authentication,
         ssh_discovery=ssh_discovery,

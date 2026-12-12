@@ -231,6 +231,15 @@ class NotificationTests(unittest.TestCase):
                 {"MOCOP_WEBHOOK_URL": "https://hooks.example.test/event"},
                 resolver_for("127.0.0.1"),
             ),
+            # NAT64 (RFC 6052): the translator reaches the embedded IPv4.
+            (
+                {"MOCOP_WEBHOOK_URL": "https://hooks.example.test/event"},
+                resolver_for("64:ff9b::7f00:1"),
+            ),
+            (
+                {"MOCOP_WEBHOOK_URL": "https://hooks.example.test/event"},
+                resolver_for("64:ff9b::a00:1"),
+            ),
             (
                 {"MOCOP_WEBHOOK_URL": "https://[broken/event"},
                 resolver_for("8.8.8.8"),
@@ -249,6 +258,16 @@ class NotificationTests(unittest.TestCase):
                 create_notification_sink(
                     (self.config(),), environ=environment, resolver=resolver
                 )
+
+    def test_accepts_a_nat64_address_of_a_public_ipv4_host(self) -> None:
+        create_notification_sink(
+            (self.config(),),
+            environ={
+                "MOCOP_WEBHOOK_URL": "https://hooks.example.test/event",
+                "MOCOP_WEBHOOK_SECRET": "secret",
+            },
+            resolver=resolver_for("64:ff9b::808:808"),
+        ).close()
 
     def test_rejects_non_utf8_webhook_environment_without_leaking_unicode_errors(
         self,

@@ -24,15 +24,18 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from . import __version__
 from .api_manifest import API_ROUTES, EVENT_STREAM_RESPONSE_TYPE, RESPONSE_TYPES
 from .config import ConfigError, MonitorConfig
 from .config_loader import load_config, resolve_config_path
+from .hostnames import local_base_url
 from .lifecycle import LifecycleError, access_token_path, read_access_token
 
-_WILDCARD_BINDS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
+# The listener is local: proxy variables meant for outbound traffic would
+# otherwise carry the Bearer header to the proxy.
+_OPENER = build_opener(ProxyHandler({}))
 # Four missed 15 s heartbeats before a followed event stream is declared dead.
 _STREAM_SILENCE_SECONDS = 60.0
 # No path is routed for both methods, so one tier per path is exact.
@@ -63,9 +66,7 @@ class ApiResponse:
 
 def service_url(config: MonitorConfig) -> str:
     """The loopback-reachable base URL of the configured listener."""
-    host = _WILDCARD_BINDS.get(config.listen_host.strip().lower(), config.listen_host)
-    authority = f"[{host.replace('%', '%25')}]" if ":" in host else host
-    return f"http://{authority}:{config.listen_port}"
+    return local_base_url(config.listen_host, config.listen_port)
 
 
 def route_access(path: str) -> str | None:
@@ -159,7 +160,7 @@ def request(
         # heartbeat every 15 s, so silence beyond this means the service is gone.
         timeout = max(timeout, _STREAM_SILENCE_SECONDS)
     try:
-        response = urlopen(
+        response = _OPENER.open(
             Request(
                 url,
                 data=data,

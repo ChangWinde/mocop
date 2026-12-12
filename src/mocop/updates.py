@@ -153,7 +153,6 @@ class UpdateManager:
         self._poll_thread: threading.Thread | None = None
         self._apply_thread: threading.Thread | None = None
         self._latest: tuple[int, int, int] | None = None
-        self._assets: dict[str, str] = {}
         self._checked_at: str | None = None
         self._state = "idle"
         self._detail: str | None = None
@@ -228,9 +227,11 @@ class UpdateManager:
                 assets[name] = url
         with self._lock:
             self._latest = latest
-            self._assets = assets
             self._checked_at = self._clock()
-            if self._state == "failed" and self._update_available_locked():
+            if self._state == "idle":
+                # The only idle detail is an earlier release-check failure.
+                self._detail = None
+            elif self._state == "failed" and self._update_available_locked():
                 # A newer release supersedes a failed attempt at an older one.
                 self._state = "idle"
                 self._detail = None

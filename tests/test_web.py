@@ -79,8 +79,12 @@ def serve_in_thread(
         authentication=authentication,
         updates=updates,
     )
+    # A short shutdown poll keeps each test's teardown from waiting 0.5 s.
     thread = threading.Thread(
-        target=server.serve_forever, name="mocop-http", daemon=True
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        name="mocop-http",
+        daemon=True,
     )
     thread.start()
     return server, thread

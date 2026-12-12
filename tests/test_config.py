@@ -274,6 +274,26 @@ else:
             84,
         )
 
+    def test_scoped_thresholds_share_the_global_bounds(self) -> None:
+        # disk_min_free_gib is GiB, not a percentage: a scope may ask for more
+        # free space than 100 GiB, within the same cap as the global value.
+        for value, accepted in ((500, True), (1_048_576, True), (1_048_577, False)):
+            with self.subTest(value=value):
+                config = valid_config()
+                config["hosts"] = ["gpu-01"]
+                config["incident_overrides"] = {
+                    "hosts": {"gpu-01": {"thresholds": {"disk_min_free_gib": value}}}
+                }
+                path = self.write(config)
+                if accepted:
+                    override = dict(load_config(path).host_incident_overrides)
+                    self.assertEqual(
+                        override["gpu-01"].threshold("disk_min_free_gib"), value
+                    )
+                else:
+                    with self.assertRaisesRegex(ConfigError, "between 0 and 1048576"):
+                        load_config(path)
+
     def test_rejects_ambiguous_or_unsafe_incident_operations(self) -> None:
         cases = (
             [
@@ -1419,6 +1439,19 @@ else:
                 value["listen_host"] = listen_host
                 with self.assertRaisesRegex(ConfigError, "valid hostname"):
                     load_config(self.write(value))
+
+    def test_listen_host_is_stored_in_its_canonical_form(self) -> None:
+        # The bind call and the client URL take the hostname, not a bracketed
+        # authority or a trailing-dot spelling.
+        for listen_host, expected in (
+            ("[::1]", "::1"),
+            (" LOCALHOST. ", "localhost"),
+            ("0.0.0.0", "0.0.0.0"),
+        ):
+            with self.subTest(listen_host=listen_host):
+                value = valid_config()
+                value["listen_host"] = listen_host
+                self.assertEqual(load_config(self.write(value)).listen_host, expected)
 
     def test_relative_ssh_config_is_resolved_from_monitor_config(self) -> None:
         value = valid_config()
