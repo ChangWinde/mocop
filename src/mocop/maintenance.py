@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from .models import utc_iso
+
 
 @dataclass(frozen=True, slots=True)
 class MaintenanceWindowConfig:
@@ -72,15 +74,13 @@ class MaintenanceWindowConfig:
         if not self.recurring:
             assert self.until is not None
             return {
-                "until": self.until.isoformat(timespec="seconds").replace(
-                    "+00:00", "Z"
-                ),
+                "until": utc_iso(self.until),
                 "reason": self.reason,
             }
         now = at or datetime.now(timezone.utc)
         end = self._instance_end(now)
         return {
-            "until": end.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "until": utc_iso(end),
             "reason": self.reason,
             "recurring": True,
             "cadence": self.cadence,

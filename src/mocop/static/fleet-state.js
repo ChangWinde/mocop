@@ -13,7 +13,7 @@
 
   const HOLDER_MIN_MIB = 256;
   const SHARED_FILESYSTEMS = Object.freeze(new Set([
-    "nfs", "nfs4", "cifs", "smb3", "smbfs", "lustre", "gpfs", "ceph", "cephfs",
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "lustre", "gpfs", "ceph", "cephfs",
     "glusterfs", "beegfs", "9p", "afs", "ocfs2", "gfs2", "orangefs", "pvfs2",
   ]));
   const ACTIVITY_KEYS = Object.freeze(["compute", "occupied", "free", "unknown", "offline"]);
@@ -51,9 +51,12 @@
     return Object.freeze({ ...counts, online: counts.compute + counts.occupied + counts.free + counts.unknown });
   }
 
-  function isShared(filesystemType) {
+  // A shared type, or a remote device (//server/share, server:/path) of any type.
+  function isShared(filesystemType, device = "") {
     const type = String(filesystemType || "").toLowerCase();
-    return SHARED_FILESYSTEMS.has(type) || type.startsWith("fuse.") || type.startsWith("nfs");
+    const source = String(device || "");
+    return SHARED_FILESYSTEMS.has(type) || type.startsWith("fuse.") || type.startsWith("nfs")
+      || source.startsWith("//") || (source.includes(":") && !source.startsWith("/"));
   }
 
   // Local disks are already unique per host by device (the probe dedupes
@@ -66,7 +69,7 @@
       const seen = new Set();
       for (const disk of server.system.disks || []) {
         if (!finite(disk.total_mib) || !finite(disk.used_mib)) continue;
-        if (isShared(disk.filesystem_type)) {
+        if (isShared(disk.filesystem_type, disk.device)) {
           if (!shared.has(disk.device)) shared.set(disk.device, disk);
         } else if (!seen.has(disk.device)) {
           seen.add(disk.device);

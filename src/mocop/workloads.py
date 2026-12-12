@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from .models import WorkloadMetadata
+from .models import WorkloadMetadata, utc_iso
 
 _MAX_WORKLOAD_RECORDS = 4_096
 _MAX_WORKLOAD_START_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z
@@ -27,11 +27,7 @@ def _workload_start_iso(value: str) -> str | None:
         return None
     if not text.isdigit() or not 0 < int(text) <= _MAX_WORKLOAD_START_EPOCH:
         raise ValueError("resource payload has an invalid workload start time")
-    return (
-        datetime.fromtimestamp(int(text), tz=timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
+    return utc_iso(datetime.fromtimestamp(int(text), tz=timezone.utc))
 
 
 def _sanitized_workload_command(value: str) -> str | None:

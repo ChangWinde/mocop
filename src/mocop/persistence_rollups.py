@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
+from .models import utc_iso
 from .persistence_transitions import decode_process_rows, emission_order
 from .persistence_validation import PROCESS_ROW_FILTER
 from .reports import ReportInputs
@@ -142,11 +143,11 @@ def prune_rollups(connection: sqlite3.Connection, retention_hours: int) -> None:
     )
     connection.execute(
         "DELETE FROM gpu_retired_memory WHERE hour < ?",
-        (cutoff.isoformat(timespec="seconds").replace("+00:00", "Z"),),
+        (utc_iso(cutoff),),
     )
     connection.execute(
         "DELETE FROM gpu_hourly WHERE hour < ?",
-        (cutoff.isoformat(timespec="seconds").replace("+00:00", "Z"),),
+        (utc_iso(cutoff),),
     )
 
 

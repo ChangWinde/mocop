@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .models import GpuProcess, epoch_seconds
+from .models import GpuProcess, epoch_seconds, utc_iso
 from .occupancy import Interval, ProcessKey
 from .telemetry_points import GpuProcessTransition
 from .usage import GpuKey, aggregate_usage
@@ -34,10 +34,6 @@ class ReportInputs:
     transitions: dict[GpuKey, tuple[dict[str, object], ...]]
     hourly: tuple[HourlyRow, ...]
     retention_hours: int
-
-
-def _iso(moment: datetime) -> str:
-    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _hour_epoch(hour: str) -> float | None:
@@ -145,7 +141,7 @@ def usage_report(
     since = now - timedelta(hours=window_hours)
     report["source"] = "history"
     report["retentionHours"] = inputs.retention_hours
-    report["coveredFromAt"] = _iso(max(since, retention_start))
+    report["coveredFromAt"] = utc_iso(max(since, retention_start))
     report["days"] = [
         {
             "day": day,
@@ -172,7 +168,7 @@ def utilization_report(
 ) -> dict[str, object]:
     """Hourly utilization series per host (or per device of one host)."""
     since = now - timedelta(hours=window_hours)
-    since_hour = _iso(since.replace(minute=0, second=0, microsecond=0))
+    since_hour = utc_iso(since.replace(minute=0, second=0, microsecond=0))
     series: dict[str, dict[str, list[float]]] = defaultdict(
         lambda: defaultdict(lambda: [0, 0, 0, 0.0, 0, 0.0, 0.0])
     )
@@ -241,8 +237,8 @@ def utilization_report(
         for subject, hours in sorted(series.items())
     ]
     return {
-        "generatedAt": _iso(now),
-        "sinceAt": _iso(since),
+        "generatedAt": utc_iso(now),
+        "sinceAt": utc_iso(since),
         "windowHours": window_hours,
         "resolution": "hour",
         "host": host,

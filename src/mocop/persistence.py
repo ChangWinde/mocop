@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .config import PersistenceConfig
 from .incident_types import IncidentEvent
+from .models import utc_iso
 from .persistence_api import (
     DisabledPersistence,
     PersistenceError,
@@ -547,7 +548,7 @@ class SqliteTelemetryPersistence:
         cutoff = datetime.now(timezone.utc) - timedelta(
             hours=self._config.retention_hours
         )
-        cutoff_text = cutoff.isoformat(timespec="seconds").replace("+00:00", "Z")
+        cutoff_text = utc_iso(cutoff)
         connection.execute("DELETE FROM history WHERE observed_at < ?", (cutoff_text,))
         prune_incidents(connection, cutoff_text, companions=self._companions_enabled)
         if self._companions_enabled:

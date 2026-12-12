@@ -17,7 +17,8 @@ from .incident_types import (
     IncidentState,
     OpenIncident,
 )
-from .models import ProbeResult, epoch_seconds
+from .models import ProbeResult, epoch_seconds, percentage
+from .storage_totals import is_shared_volume
 
 # Pending condition: latest reading, streak count and start, severity run count/start.
 _Candidate = tuple[IncidentCondition, int, str, int, str]
@@ -108,23 +109,14 @@ class ThresholdIncidentPolicy:
         return result
 
     @staticmethod
-    def _percentage(used: float, total: float) -> float:
-        return round((used / total) * 100, 2) if total > 0 else 0.0
-
-    @staticmethod
     def _severity(value: float, critical_at: float = 95) -> IncidentSeverity:
         return "critical" if value >= critical_at else "warning"
 
     @staticmethod
     def _network_disk_group_key(device: str, filesystem_type: str) -> str | None:
-        filesystem = filesystem_type.lower()
-        is_network = (
-            filesystem in {"nfs", "nfs4", "cifs", "smb3", "sshfs", "ceph", "glusterfs"}
-            or filesystem.startswith(("fuse.sshfs", "fuse.glusterfs"))
-            or device.startswith("//")
-            or (":" in device and not device.startswith("/"))
-        )
-        return f"{filesystem}|{device}" if is_network else None
+        if not is_shared_volume(filesystem_type, device):
+            return None
+        return f"{filesystem_type.lower()}|{device}"
 
     def conditions(self, result: ProbeResult) -> dict[str, IncidentCondition]:
         thresholds = self._thresholds_for(result.host)
@@ -184,7 +176,7 @@ class ThresholdIncidentPolicy:
                 key="memory",
                 category="memory",
                 resource="RAM",
-                value=self._percentage(system.memory_used_mib, system.memory_total_mib),
+                value=percentage(system.memory_used_mib, system.memory_total_mib),
                 threshold=threshold("memory_warning_pct"),
                 observed_at=result.observed_at,
             )
@@ -194,7 +186,7 @@ class ThresholdIncidentPolicy:
                     key="swap",
                     category="swap",
                     resource="Swap",
-                    value=self._percentage(system.swap_used_mib, system.swap_total_mib),
+                    value=percentage(system.swap_used_mib, system.swap_total_mib),
                     threshold=threshold("swap_warning_pct"),
                     observed_at=result.observed_at,
                     critical_at=90,
@@ -281,7 +273,7 @@ class ThresholdIncidentPolicy:
                 critical_at=temperature_threshold + 5,
             )
             memory_pct = (
-                self._percentage(gpu.memory_used_mib, gpu.memory_total_mib)
+                percentage(gpu.memory_used_mib, gpu.memory_total_mib)
                 if gpu.memory_used_mib is not None
                 and gpu.memory_total_mib is not None
                 and gpu.memory_total_mib > 0

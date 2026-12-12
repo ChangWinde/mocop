@@ -21,11 +21,11 @@ import threading
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
 from . import __version__
+from .models import utc_now
 
 
 class UpdateStatusSource(Protocol):
@@ -115,14 +115,6 @@ def _uv_executable() -> str | None:
     return str(default) if default.exists() else None
 
 
-def _utc_now_iso() -> str:
-    return (
-        datetime.now(tz=timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
-
-
 class UpdateManager:
     """Poll the official releases and apply one verified wheel on request.
 
@@ -139,7 +131,7 @@ class UpdateManager:
         restart: Callable[[], None] | None = None,
         fetch: Callable[[str, int], bytes] = _fetch_bounded,
         run_process: Callable[..., subprocess.CompletedProcess] | None = None,
-        clock: Callable[[], str] = _utc_now_iso,
+        clock: Callable[[], str] = utc_now,
     ) -> None:
         self._config = config
         self._current = parse_release_tag(f"v{current_version}")

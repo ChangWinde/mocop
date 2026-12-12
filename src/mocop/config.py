@@ -12,6 +12,7 @@ from .discovery_policy import (
     SshDiscoveryConfig,
 )
 from .maintenance import MaintenanceWindowConfig
+from .models import utc_iso
 from .updates import UpdatesConfig
 
 CONFIG_ENV_VAR = "MOCOP_CONFIG"
@@ -101,7 +102,7 @@ class IncidentActionConfig:
             "host": self.host,
             "condition_key": self.condition_key,
             "action": self.action,
-            "until": self.until.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "until": utc_iso(self.until),
             "reason": self.reason,
             "incident_started_at": self.incident_started_at,
         }

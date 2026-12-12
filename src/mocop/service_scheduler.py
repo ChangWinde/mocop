@@ -77,7 +77,9 @@ class MonitorService:
         self._config_lock = threading.Lock()
         self._config_update_lock = threading.Lock()
         self._config_generation = 0
-        self._discovered_hosts: tuple[str, ...] = ()
+        # None until a discovery succeeds: no host list is known yet, which
+        # is not the same as an empty one.
+        self._discovered_hosts: tuple[str, ...] | None = None
         self._host_source = host_source
         self._probe = probe
         self._state = state
@@ -90,10 +92,6 @@ class MonitorService:
         self._runtime_in_flight: set[str] = set()
         self._manual_probe_requests: set[str] = set()
         self._last_manual_probe_at: dict[str, float] = {}
-
-    def _apply_discovery_metadata(self, discovery: HostDiscoverySnapshot) -> None:
-        self._state.set_host_groups(discovery.host_groups)
-        self._state.set_topology(discovery.topology)
 
     def request_probe(self, host: str) -> dict[str, object]:
         """Queue one bounded host probe without changing the periodic schedule."""
@@ -147,23 +145,24 @@ class MonitorService:
             except (OSError, ValueError):
                 discovery = None
             with self._config_lock:
-                self._discovered_hosts = tuple(
-                    host
-                    for host in (
-                        discovery.hosts
-                        if discovery is not None
-                        else self._discovered_hosts
-                    )
-                    if host not in config.exclude_hosts
-                )
-                self._state.reconfigure(config, self._discovered_hosts)
-                with self._probe_control_lock:
-                    self._runtime_hosts.intersection_update(self._discovered_hosts)
-                    self._manual_probe_requests.intersection_update(
-                        self._discovered_hosts
-                    )
                 if discovery is not None:
-                    self._apply_discovery_metadata(discovery)
+                    known = discovery.hosts
+                    host_groups, topology = discovery.host_groups, discovery.topology
+                else:
+                    known = self._discovered_hosts
+                    host_groups, topology = config.host_groups, config.topology
+                if known is not None:
+                    self._discovered_hosts = tuple(
+                        host for host in known if host not in config.exclude_hosts
+                    )
+                    with self._probe_control_lock:
+                        self._runtime_hosts.intersection_update(self._discovered_hosts)
+                        self._manual_probe_requests.intersection_update(
+                            self._discovered_hosts
+                        )
+                self._state.reconfigure(
+                    config, self._discovered_hosts, host_groups, topology
+                )
                 self._config = config
                 self._config_generation += 1
             self._scheduler_wakeup.set()
@@ -239,24 +238,10 @@ class MonitorService:
             if isinstance(self._probe, InventoryAwareResourceProbe):
                 self._probe.retain_hosts(set(hosts))
             self._state.set_collector_error(None)
-            self._apply_discovery_metadata(discovery)
-            self._state.set_hosts(hosts)
-        active_hosts = set(hosts)
-        self._failure_counts = {
-            host: failures
-            for host, failures in self._failure_counts.items()
-            if host in active_hosts
-        }
-        self._next_probe_at = {
-            host: retry_at
-            for host, retry_at in self._next_probe_at.items()
-            if host in active_hosts
-        }
-        self._backoff_policies = {
-            host: policy
-            for host, policy in self._backoff_policies.items()
-            if host in active_hosts
-        }
+            self._state.install_discovery(
+                hosts, discovery.host_groups, discovery.topology
+            )
+        self._prune_schedules(set(hosts))
         now = time.monotonic()
         self._rebase_failure_backoff(now, config)
         due_hosts = tuple(
@@ -485,9 +470,12 @@ class MonitorService:
                             if host not in config.exclude_hosts
                         )
                         self._state.set_collector_error(None)
-                        self._apply_discovery_metadata(discovery)
-                        self._state.set_hosts(self._discovered_hosts)
-                    active_hosts = self._discovered_hosts
+                        self._state.install_discovery(
+                            self._discovered_hosts,
+                            discovery.host_groups,
+                            discovery.topology,
+                        )
+                    active_hosts = self._discovered_hosts or ()
                     previous_host_set = active_host_set
                     active_host_set = set(active_hosts)
                     with self._probe_control_lock:

@@ -2797,6 +2797,21 @@ class MonitorServiceTests(unittest.TestCase):
         self.assertEqual(server["group"], "bastion")
         self.assertEqual(state.incidents(10)["correlations"], [])
 
+        # A config edit installs discovery's groups in the same state change;
+        # the configured (empty) groups are never published in between.
+        installed: list[tuple[tuple[str, str], ...]] = []
+        set_host_groups = state.set_host_groups
+
+        def record(host_groups: tuple[tuple[str, str], ...]) -> None:
+            installed.append(host_groups)
+            set_host_groups(host_groups)
+
+        with patch.object(state, "set_host_groups", record):
+            service.update_config(replace(config, poll_interval_seconds=3))
+
+        self.assertEqual(set(installed), {(("gpu-01", "bastion"),)})
+        self.assertEqual(state.snapshot()["servers"][0]["group"], "bastion")
+
     def test_replaces_persisted_collector_policy_without_restart(self) -> None:
         config = MonitorConfig(
             ssh_config=Path("/tmp/config"),
@@ -2836,6 +2851,57 @@ class MonitorServiceTests(unittest.TestCase):
             "Driver upgrade",
         )
         self.assertEqual(probe.calls, [("gpu-01", ("gpu-01",), 24, 7)])
+
+    def test_config_edit_before_first_discovery_keeps_restored_state(self) -> None:
+        # Until one discovery succeeds the scheduler knows no hosts; that is
+        # not a host list, so an edit then must not drop restored incidents.
+        opened_at = "2026-08-10T00:00:00Z"
+        restored = LoadedTelemetry(
+            {},
+            (),
+            open_incidents=(
+                OpenIncident(
+                    "gpu-01",
+                    IncidentCondition(
+                        key="connectivity",
+                        category="connectivity",
+                        resource="SSH",
+                        severity="critical",
+                        value=None,
+                        threshold=None,
+                        observed_at=opened_at,
+                    ),
+                    opened_at,
+                ),
+            ),
+        )
+        notifications = _RecordingNotifications()
+        state = StateStore(
+            5,
+            restored=restored,
+            notifications=notifications,
+            utc_clock=lambda: datetime(2026, 8, 10, 1, tzinfo=timezone.utc),
+        )
+        config = MonitorConfig(
+            ssh_config=Path("/tmp/config"),
+            auto_discover=False,
+            hosts=("gpu-01",),
+            exclude_hosts=frozenset(),
+            poll_interval_seconds=5,
+            probe_timeout_seconds=12,
+            connect_timeout_seconds=5,
+            max_workers=2,
+            listen_host="127.0.0.1",
+            listen_port=8787,
+        )
+        service = MonitorService(config, _FailingHostSource(), _RecordingProbe(), state)
+
+        service.update_config(replace(config, poll_interval_seconds=3))
+        state.set_hosts(("gpu-01",))
+
+        self.assertEqual(notifications.published, [])
+        (condition,) = state.incidents(10)["active"]
+        self.assertEqual(condition["firstObservedAt"], opened_at)
 
     def test_shutdown_wait_tracks_runtime_probe_timeout_updates(self) -> None:
         config = MonitorConfig(

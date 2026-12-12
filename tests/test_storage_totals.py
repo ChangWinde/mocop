@@ -4,11 +4,14 @@ import json
 import unittest
 from pathlib import Path
 
+from mocop.config import ThresholdConfig
+from mocop.incidents import ThresholdIncidentPolicy
 from mocop.models import DiskMetrics, ProbeResult, SystemMetrics
 from mocop.service import StateStore
 from mocop.storage_totals import (
     SHARED_FILESYSTEMS,
     is_shared_filesystem,
+    is_shared_volume,
     storage_totals,
 )
 
@@ -62,6 +65,30 @@ class StorageTotalsTests(unittest.TestCase):
         for case in self.fixture["cases"]:
             with self.subTest(case=case["name"]):
                 self.assertEqual(storage_totals(case["servers"]), case["expected"])
+
+    def test_incidents_group_exactly_the_volumes_totals_count_once(self) -> None:
+        # A full shared volume is one condition across hosts (one groupKey)
+        # and one volume in the storage totals; both read one classifier.
+        policy = ThresholdIncidentPolicy(ThresholdConfig())
+        for device, kind, shared in (
+            ("10.0.0.9:/export", "nfs4", True),
+            ("gpfs0", "gpfs", True),
+            ("beegfs_nodev", "beegfs", True),
+            ("s3fs", "fuse.s3fs", True),
+            ("srv:/export", "sshfs", True),
+            ("//nas/share", "smbfs", True),
+            ("srv:/export", "fuse", True),
+            ("/dev/nvme0n1p2", "ext4", False),
+            ("overlay", "overlay", False),
+        ):
+            with self.subTest(kind=kind, device=device):
+                self.assertEqual(is_shared_volume(kind, device), shared)
+                full = DiskMetrics(device, kind, "/data", 100, 99, 1, 99)
+                conditions = policy.conditions(
+                    ProbeResult("gpu-1", "online", 1, system=_system(full))
+                )
+                group_key = conditions[f"disk:{device}:/data"].group_key
+                self.assertEqual(group_key is not None, shared)
 
     def test_snapshot_stats_count_a_shared_volume_once(self) -> None:
         lustre = DiskMetrics("lfs@tcp:/share", "lustre", "/share", 1000, 500, 500, 50)

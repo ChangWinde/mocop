@@ -138,6 +138,22 @@ class AggregateUsageTests(unittest.TestCase):
         self.assertEqual(owner["gpuSeconds"], 30 * 60.0)
         self.assertEqual(usage["earliestDataAt"], _at(50))
 
+    def test_earliest_data_is_the_oldest_sample_not_the_first_stored(self) -> None:
+        # A clock step (NTP) can store a later sample first; coverage starts
+        # at the oldest one.
+        usage = aggregate_usage(
+            now=NOW,
+            window_hours=1,
+            owner_limit=10,
+            busy_pct=20.0,
+            events_by_gpu={GPU: [Transition(_at(10), "started", 1, "train")]},
+            active_by_gpu={GPU: {(1, "train"): GpuProcess(1, "train", 100)}},
+            utilization_by_gpu={
+                GPU: [(_at(30), 50.0), (_at(59), 50.0), (_at(58), 5.0)]
+            },
+        )
+        self.assertEqual(usage["earliestDataAt"], _at(59))
+
     def test_pairs_transitions_merges_owners_and_classifies_idle_time(self) -> None:
         alice = {"owner": "alice", "kind": "slurm"}
         events = [

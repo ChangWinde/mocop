@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from .models import GpuProcess, epoch_seconds
+from .models import GpuProcess, epoch_seconds, utc_iso
 from .occupancy import (
     Interval,
     ProcessKey,
@@ -41,10 +41,6 @@ class _OwnerUsage:
     hosts: set[str] = field(default_factory=set)
     gpus: set[GpuKey] = field(default_factory=set)
     kinds: dict[str, int] = field(default_factory=dict)
-
-
-def _iso(moment: datetime) -> str:
-    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _classify(
@@ -172,8 +168,12 @@ def aggregate_usage(
                 continue
             point_epochs.append(epoch)
             point_idle.append(None if utilization is None else utilization < busy_pct)
-        if point_epochs and (earliest_data is None or point_epochs[0] < earliest_data):
-            earliest_data = point_epochs[0]
+        if point_epochs:
+            # Samples can be stored out of order after a clock step.
+            oldest = min(point_epochs)
+            earliest_data = (
+                oldest if earliest_data is None else min(earliest_data, oldest)
+            )
         host = key[0]
         by_owner: dict[str | None, list[Interval]] = {}
         for interval in intervals:
@@ -203,8 +203,8 @@ def aggregate_usage(
         key=lambda item: (-item[1].gpu_seconds, item[0] is None, item[0] or ""),
     )
     return {
-        "generatedAt": _iso(now),
-        "sinceAt": _iso(now - timedelta(hours=window_hours)),
+        "generatedAt": utc_iso(now),
+        "sinceAt": utc_iso(now - timedelta(hours=window_hours)),
         "windowHours": window_hours,
         "gpuBusyPct": busy_pct,
         "resolution": resolution,
@@ -231,7 +231,7 @@ def aggregate_usage(
             sum(usage.gpu_seconds for usage in owners.values()), 1
         ),
         "earliestDataAt": (
-            _iso(datetime.fromtimestamp(earliest_data, tz=timezone.utc))
+            utc_iso(datetime.fromtimestamp(earliest_data, tz=timezone.utc))
             if earliest_data is not None
             else None
         ),
