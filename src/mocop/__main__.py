@@ -229,7 +229,7 @@ def _run_monitor(args: argparse.Namespace) -> int:
         collector.start()
         updates.start()
         print(f"Configuration: {config_path}")
-        dashboard_url = _http_url(config.listen_host, config.listen_port)
+        dashboard_url = api_client.service_url(config) + "/"
         if not args.managed_service and access_token:
             dashboard_url += f"#access_token={access_token}"
         print(f"Mocop: {dashboard_url}")
@@ -423,7 +423,7 @@ def _install_service(config_path: Path, *, as_json: bool) -> int:
             print("Logs: journalctl --user -u mocop -f")
         return 1
     manager.commit_install()
-    dashboard_url = _http_url(config.listen_host, config.listen_port)
+    dashboard_url = api_client.service_url(config) + "/"
     if token:
         dashboard_url += f"#access_token={token}"
     if as_json:
@@ -569,11 +569,6 @@ def _run_lifecycle(args: argparse.Namespace) -> int:
         return 0
     print(f"Stopped and removed {manager.unit_path}")
     return 0
-
-
-def _http_url(host: str, port: int) -> str:
-    authority = f"[{host.replace('%', '%25')}]" if ":" in host else host
-    return f"http://{authority}:{port}/"
 
 
 def main(argv: list[str] | None = None) -> int:

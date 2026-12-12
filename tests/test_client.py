@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -34,7 +35,11 @@ class ApiClientTests(unittest.TestCase):
         self.server = MonitorHttpServer(
             ("127.0.0.1", 0), self.state, access_token=TOKEN
         )
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
         self.thread.start()
         self.addCleanup(self._stop_server)
         self.config_path = self.root / "config.json"
@@ -240,6 +245,26 @@ class ApiClientTests(unittest.TestCase):
         code, body = self.run_api("/api/meta")
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(body)["code"], "CONNECTION_FAILED")
+
+    def test_proxy_environment_never_sees_the_capability(self) -> None:
+        # A proxy variable meant for outbound traffic must not route the
+        # Bearer header off the loopback listener.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_port = probe.getsockname()[1]
+        environment = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.lower().endswith("_proxy")
+        }
+        environment["http_proxy"] = f"http://127.0.0.1:{closed_port}"
+        # urlopen caches an opener that read the environment on first use.
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch("urllib.request._opener", None),
+        ):
+            code, body = self.run_api("/api/snapshot")
+        self.assertEqual(code, 0, body)
 
     def test_event_stream_is_forwarded_line_by_line(self) -> None:
         config = load_config(self.config_path)

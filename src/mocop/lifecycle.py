@@ -19,6 +19,7 @@ from .config import (
     is_safe_alias,
 )
 from .config_loader import load_config, load_private_config
+from .hostnames import local_connect_host
 from .privatefiles import (
     PRIVATE_FILE_MODE,
     acquire_private_lock,
@@ -96,7 +97,9 @@ def ensure_access_token(config_path: Path) -> Path:
 def read_access_token(path: Path) -> str:
     descriptor = -1
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a FIFO in the token's place fails the type check below
+        # instead of blocking the open until some writer appears.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         metadata = os.fstat(descriptor)
         if not is_private_regular_file(metadata) or not 32 <= metadata.st_size <= 256:
             raise LifecycleError("dashboard access token must be a private file")
@@ -590,9 +593,7 @@ class UserServiceManager:
         listener may appear well after the unit is active; the default window
         covers a history at the persistence size cap on a loaded host.
         """
-        connect_host = (
-            "127.0.0.1" if host == "0.0.0.0" else "::1" if host == "::" else host
-        )
+        connect_host = local_connect_host(host)
         deadline = clock() + max(0.0, timeout_seconds)
         while True:
             connection: http.client.HTTPConnection | None = None

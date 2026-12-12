@@ -60,6 +60,15 @@ class WebhookSender(Protocol):
 
 
 AddressResolver = Callable[..., list[tuple[object, ...]]]
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if address in _NAT64_PREFIX:
+        # RFC 6052: a NAT64 translator connects to the embedded IPv4 address,
+        # so a loopback or private one behind the global prefix is not public.
+        return ipaddress.IPv4Address(int(address) & 0xFFFF_FFFF).is_global
+    return address.is_global
 
 
 def validated_addresses(
@@ -81,7 +90,7 @@ def validated_addresses(
             parsed = ipaddress.ip_address(address)
         except (IndexError, TypeError, ValueError):
             continue
-        if not endpoint.config.allow_private_networks and not parsed.is_global:
+        if not endpoint.config.allow_private_networks and not _is_public(parsed):
             raise NotificationError("webhook hostname resolves to a non-public network")
         addresses.append(address)
     if not addresses:
@@ -96,18 +105,12 @@ class _ResolutionTask:
     outcome: queue.SimpleQueue[object]
 
 
-class _ResolverStop:
-    pass
-
-
 class BoundedResolver:
     """Run blocking DNS calls on a fixed-size, bounded daemon pool."""
 
     def __init__(self, resolver: AddressResolver) -> None:
         self._resolver = resolver
-        self._queue: queue.Queue[_ResolutionTask | _ResolverStop] = queue.Queue(
-            RESOLVER_QUEUE_CAPACITY
-        )
+        self._queue: queue.Queue[_ResolutionTask] = queue.Queue(RESOLVER_QUEUE_CAPACITY)
         self._lock = threading.Lock()
         self._closed = False
         self._stop = threading.Event()
@@ -158,8 +161,7 @@ class BoundedResolver:
                 task = self._queue.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(task, _ResolutionTask):
-                task.outcome.put(TimeoutError("webhook DNS resolver is closed"))
+            task.outcome.put(TimeoutError("webhook DNS resolver is closed"))
             self._queue.task_done()
         for worker in self._workers:
             worker.join(max(0.0, deadline - time.monotonic()))
@@ -173,12 +175,9 @@ class BoundedResolver:
             except queue.Empty:
                 continue
             try:
-                if isinstance(task, _ResolverStop):
-                    return
-                try:
-                    task.outcome.put(self._resolver(*task.args, **task.kwargs))
-                except Exception as exc:
-                    task.outcome.put(exc)
+                task.outcome.put(self._resolver(*task.args, **task.kwargs))
+            except Exception as exc:
+                task.outcome.put(exc)
             finally:
                 self._queue.task_done()
 

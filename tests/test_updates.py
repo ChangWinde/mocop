@@ -183,6 +183,22 @@ class UpdateManagerTests(unittest.TestCase):
         self.assertEqual(status["latestVersion"], "9.9.9")
         self.assertIn("release check failed", str(status["detail"]))
 
+    def test_successful_check_clears_an_earlier_check_failure(self) -> None:
+        answers = iter((OSError("network unreachable"), None))
+
+        def recovering(url: str, limit: int) -> bytes:
+            error = next(answers)
+            if error is not None:
+                raise error
+            return _Fetcher()(url, limit)
+
+        manager, _, _ = self.manager(mode="check", fetch=recovering)  # type: ignore[arg-type]
+        manager.check_now()
+        self.assertIn("release check failed", str(manager.status()["detail"]))
+        manager.check_now()
+        status = manager.status()
+        self.assertEqual((status["state"], status["detail"]), ("idle", None))
+
     def test_apply_requires_mode_restart_and_availability(self) -> None:
         checkonly, _, _ = self.manager(mode="check", restart=lambda: None)
         self.assertEqual(checkonly.apply(), (False, "self-update is not enabled"))

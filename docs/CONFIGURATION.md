@@ -137,9 +137,9 @@ its recovery, including after a restart or a new opening of the same condition.
 
 `incident_overrides` may contain only `hosts` and `groups`, each with at most
 256 entries. A scope object is non-empty and may contain `thresholds` and/or
-`exclude_disk_mounts`. Scoped numeric values are 0–100, except GPU temperature
-which is 0–150. Disk exclusions contain at most 128 unique absolute paths, each
-at most 512 characters. Host overrides take precedence over group overrides.
+`exclude_disk_mounts`. Scoped thresholds take the same ranges as the global
+`thresholds` table above. Disk exclusions contain at most 128 unique absolute
+paths, each at most 512 characters. Host overrides take precedence over group overrides.
 
 ## Host policy and maintenance
 

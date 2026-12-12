@@ -30,7 +30,9 @@ class AuthenticationTests(unittest.TestCase):
 
     def serve(self, **kwargs) -> MonitorHttpServer:
         server = MonitorHttpServer(("127.0.0.1", 0), StateStore(5), **kwargs)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
         thread.start()
 
         def stop() -> None:
@@ -263,6 +265,39 @@ class AuthenticationTests(unittest.TestCase):
         mocked.wait_until_healthy.assert_called_once_with(
             "127.0.0.1", 8787, authentication="none"
         )
+
+    def test_installer_prints_a_loopback_url_for_a_wildcard_bind(self) -> None:
+        # The server trusts loopback names, never the wildcard itself, so a
+        # printed http://0.0.0.0/ would be refused by the dashboard it names.
+        for listen_host, expected in (
+            ("0.0.0.0", "http://127.0.0.1:8787/"),
+            ("::", "http://[::1]:8787/"),
+        ):
+            with self.subTest(listen_host=listen_host):
+                write_config(
+                    self.config_path, authentication="none", listen_host=listen_host
+                )
+                with (
+                    patch("mocop.__main__.UserServiceManager") as cls,
+                    redirect_stdout(io.StringIO()) as stdout,
+                ):
+                    mocked = cls.return_value
+                    mocked.install.return_value = load_config(self.config_path)
+                    mocked.wait_until_active.return_value = True
+                    mocked.wait_until_healthy.return_value = True
+                    mocked.unit_path = self.root / "mocop.service"
+                    main(
+                        [
+                            "service",
+                            "install",
+                            "--config",
+                            str(self.config_path),
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(
+                    json.loads(stdout.getvalue())["dashboardUrl"], expected
+                )
 
     def test_health_gate_verifies_mode_not_only_http_success(self) -> None:
         manager = UserServiceManager(

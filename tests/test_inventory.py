@@ -295,6 +295,31 @@ class InventoryTests(unittest.TestCase):
         self.assertNotIn("topology", raw)
         self.assertEqual(self.updates[-1].hosts, ())
 
+    def test_edits_keep_group_overrides_the_loader_accepts(self) -> None:
+        # Groups of discovered hosts and padded group names are valid targets;
+        # an unrelated edit must not prune their overrides.
+        self.ssh_config.write_text(
+            "Host gpu-01 gpu-02 gpu-03 bastion\n", encoding="utf-8"
+        )
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["auto_discover"] = True
+        data["host_groups"] = {"gpu-01": " Training ", "gpu-02": "Inference"}
+        overrides = {
+            "Training": {"thresholds": {"disk_warning_pct": 92}},
+            "Inference": {"thresholds": {"swap_warning_pct": 70}},
+        }
+        data["incident_overrides"] = {"groups": overrides}
+        self.config_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        load_config(self.config_path)
+
+        self.inventory.change("remove", "gpu-03")
+
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["incident_overrides"]["groups"], overrides)
+
     def test_exposes_topology_without_scanning_and_prunes_removed_links(self) -> None:
         self.inventory.change("add", "gpu-02")
         data = json.loads(self.config_path.read_text(encoding="utf-8"))

@@ -65,6 +65,26 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- `mocop api` ignores `http_proxy` and the other proxy variables. With one
+  set, the request and its `Authorization: Bearer` header went to the proxy
+  instead of the local listener.
+- An inventory edit no longer deletes valid group overrides. The pruner kept
+  only groups of explicit hosts and compared unstripped names, while the
+  loader accepts any group in `host_groups`, discovered hosts included.
+- With `listen_host` `0.0.0.0` or `::`, the foreground banner and
+  `mocop service install` print a loopback URL. The printed
+  `http://0.0.0.0:<port>/` was refused by the dashboard's own Host check.
+- `listen_host` is stored in canonical form, so `"[::1]"` binds and connects
+  as `::1` instead of failing.
+- A successful release check clears an earlier "release check failed"
+  detail.
+- Scoped `incident_overrides` thresholds take the global ranges:
+  `disk_min_free_gib` accepts up to 1,048,576 GiB instead of 100.
+- Webhook targets under the NAT64 prefix `64:ff9b::/96` are judged by their
+  embedded IPv4 address, so a translated loopback or private address no
+  longer passes as public.
+- Reading the access token no longer blocks forever when a FIFO sits at its
+  path; the file is refused as not private.
 - Dashboard requests without their own deadline now give up after 20 s. A
   snapshot request stuck on a half-open connection held every recovery
   attempt until the operating system's TCP timeout, because all callers share

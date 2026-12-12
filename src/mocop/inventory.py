@@ -243,12 +243,10 @@ class ConfigInventory:
         host_overrides = overrides.get("hosts", {})
         group_overrides = overrides.get("groups", {})
         groups = data.get("host_groups", {})
+        # The loader's rule: any group named in host_groups, discovered hosts
+        # included, compared after stripping.
         configured_groups = (
-            {
-                group
-                for host, group in groups.items()
-                if host in active_hosts and isinstance(group, str)
-            }
+            {group.strip() for group in groups.values() if isinstance(group, str)}
             if isinstance(groups, dict)
             else set()
         )

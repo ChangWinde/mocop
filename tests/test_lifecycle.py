@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import time
@@ -91,6 +92,31 @@ class LifecycleTests(unittest.TestCase):
         token_path.symlink_to(target)
         with self.assertRaisesRegex(LifecycleError, "private file"):
             read_access_token(token_path)
+
+    def test_access_token_fifo_is_refused_without_waiting_for_a_writer(
+        self,
+    ) -> None:
+        token_path = self.root / "access-token"
+        os.mkfifo(token_path, 0o600)
+        outcome: list[BaseException] = []
+
+        def read() -> None:
+            try:
+                read_access_token(token_path)
+            except BaseException as exc:  # noqa: BLE001 - handed to the test
+                outcome.append(exc)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(timeout=5)
+        if reader.is_alive():
+            # Release the blocked open so the thread does not outlive the test.
+            os.close(os.open(token_path, os.O_WRONLY | os.O_NONBLOCK))
+            reader.join(timeout=5)
+            self.fail("opening a FIFO token blocked until a writer appeared")
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], LifecycleError)
+        self.assertIn("private file", str(outcome[0]))
 
     def test_user_unit_path_is_canonical_across_shell_xdg_overrides(self) -> None:
         self.assertEqual(
