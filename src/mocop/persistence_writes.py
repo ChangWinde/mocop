@@ -1,4 +1,4 @@
-"""Transactional record writes and their immutable queue payloads."""
+"""Transactional record writes; the queue payloads are in persistence_records."""
 
 from __future__ import annotations
 
@@ -22,8 +22,15 @@ from .persistence_transitions import (
     INTERNAL_USAGE_KEY,
 )
 
+_PROCESS_EVENT_INSERT = """
+    INSERT OR IGNORE INTO process_events (
+        host, gpu_id, gpu_index, observed_at, event_type,
+        pid, name, used_memory_mib, workload_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
 
-def _write(connection: sqlite3.Connection, item: _Write, busy_pct: float | None) -> int:
+
+def _write(connection: sqlite3.Connection, item: _Write, busy_pct: float) -> int:
     if isinstance(item, _HistoryWrite):
         point = item.point
         cursor = connection.execute(
@@ -88,7 +95,7 @@ def _write(connection: sqlite3.Connection, item: _Write, busy_pct: float | None)
 def _write_gpu_telemetry(
     connection: sqlite3.Connection,
     item: _GpuTelemetryWrite,
-    busy_pct: float | None,
+    busy_pct: float,
 ) -> int:
     written_records = 0
     if item.points:
@@ -100,14 +107,7 @@ def _write_gpu_telemetry(
             event for event in item.process_events if event.get("_visible") is not False
         )
         cursor = connection.executemany(
-            """
-            INSERT OR IGNORE INTO process_events (
-                host, gpu_id, gpu_index, observed_at, event_type,
-                pid, name, used_memory_mib, workload_json
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?
-            )
-            """,
+            _PROCESS_EVENT_INSERT,
             (
                 (
                     item.host,
@@ -128,12 +128,7 @@ def _write_gpu_telemetry(
             event for event in item.process_events if event.get("_visible") is False
         )
         hidden_cursor = connection.executemany(
-            """
-            INSERT OR IGNORE INTO process_events (
-                host, gpu_id, gpu_index, observed_at, event_type,
-                pid, name, used_memory_mib, workload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            _PROCESS_EVENT_INSERT,
             (
                 (
                     INTERNAL_USAGE_HOST,

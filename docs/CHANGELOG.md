@@ -65,6 +65,18 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- History persistence keeps reporting "hourly rollups wait for retention to
+  free space" until restart. The next successful history write cleared it,
+  so status read healthy while every GPU sample was still rejected, and the
+  rejected writes said "history database write failed" instead of why.
+- Only a full database postpones the hourly rollups. Any other SQLite error
+  while creating them (for example a conflicting `gpu_hourly` table) was
+  reported as waiting for space and turned GPU sample history off for the
+  life of the process. Startup now exits with `Persistence error: cannot
+  initialize SQLite history persistence` (exit code 2).
+- Rollup pruning keeps the hour that straddles the retention cutoff. A
+  `GET /api/reports/utilization` over the full 2,160 h retention always
+  lacked its first hour.
 - A configuration edit made before the first successful host discovery no
   longer wipes restored state. The scheduler treated "no discovery yet" as an
   empty host list: every restored incident resolved (with a `resolved`

@@ -61,7 +61,7 @@ def write_gpu_points(
     connection: sqlite3.Connection,
     host: str,
     points: tuple[dict[str, object], ...],
-    busy_pct: float | None,
+    busy_pct: float,
 ) -> int:
     count = 0
     for point in points:
@@ -72,7 +72,7 @@ def write_gpu_points(
             key,
         ).fetchone()
         legacy = False
-        if old is not None and busy_pct is not None:
+        if old is not None:
             previous = dict(
                 point,
                 utilizationGpuPct=old[0],
@@ -112,7 +112,7 @@ def write_gpu_points(
             ),
         )
         count += 1
-        if busy_pct is None or legacy:
+        if legacy:
             # Older aggregates have no per-sample busy threshold. Preserve
             # their contribution rather than guessing an inverse for it.
             continue

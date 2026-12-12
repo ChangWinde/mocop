@@ -25,12 +25,7 @@ def persist_incidents(
         (key, condition.critical_at)
         for key, condition in store._incidents._active.get(host, {}).items()
     )
-    record = getattr(store._persistence, "record_incident_state", None)
-    if record is not None:
-        record(host, events, criteria)
-    elif events:
-        # Preserve the transition-only contract for older in-process adapters.
-        store._persistence.record_incidents(events)
+    store._persistence.record_incident_state(host, events, criteria)
 
 
 def write_criteria(

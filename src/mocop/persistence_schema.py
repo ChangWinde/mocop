@@ -1,9 +1,8 @@
-"""The history database's schema: DDL, column contracts, and row validity.
+"""The history database's schema: DDL and column contracts.
 
-``persistence.py`` owns connections, the writer thread, retention, and
-restore; this module owns what the tables look like and which stored rows are
-allowed to round-trip. The row filters run in SQL before any restore limit
-applies, so a corrupt row never displaces an older valid record.
+``persistence.py`` owns connections, the writer thread, and retention;
+``persistence_restore.py`` owns restore, and ``persistence_validation.py``
+the row filters that decide which stored rows may round-trip.
 """
 
 from __future__ import annotations

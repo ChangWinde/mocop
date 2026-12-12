@@ -185,8 +185,8 @@ def restore_telemetry(
         """,
         history_points,
     )
-    # Same-timestamp transitions restore with ``stopped`` before
-    # ``started``; the selection order is the exact reverse.
+    # The ORDER BY only makes the LIMIT pick the same newest rows every time;
+    # ``emission_order`` below puts same-second pairs back in emitted order.
     process_rows = _newest_per_partition(
         connection,
         "process_events",

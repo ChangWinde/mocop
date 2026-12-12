@@ -1,8 +1,19 @@
-"""Bounded SQLite page reclaim and startup rebuilding."""
+"""SQLite size handling: the size-cap error, bounded page reclaim, and
+startup rebuilding."""
 
 from __future__ import annotations
 
 import sqlite3
+
+_SQLITE_FULL_ERRORCODE = 13  # sqlite3.SQLITE_FULL is unavailable on Python 3.10
+
+
+def is_size_error(exc: sqlite3.Error) -> bool:
+    """Whether SQLite refused a write because the database hit its size cap."""
+    if getattr(exc, "sqlite_errorcode", None) == _SQLITE_FULL_ERRORCODE:
+        return True
+    return "full" in str(exc).lower()
+
 
 # Steady-state retention frees a few dozen pages a minute. The online reclaim
 # after each prune is bounded in pages (8 MiB at the 4 KiB page size) and in
