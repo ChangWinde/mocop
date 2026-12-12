@@ -20,7 +20,12 @@ from mocop.models import ProbeResult
 from mocop.persistence import SqliteTelemetryPersistence, _Flush
 from mocop.persistence_gpu import write_gpu_points
 from mocop.persistence_records import _GpuTelemetryWrite, _HistoryWrite
-from mocop.persistence_rollups import ROLLUP_STATEMENTS
+from mocop.persistence_rollups import (
+    ROLLUP_RETENTION_HOURS,
+    ROLLUP_STATEMENTS,
+    ensure_rollups,
+    prune_rollups,
+)
 
 from .test_incidents import gpu, system
 from .test_persistence import (
@@ -715,6 +720,75 @@ class PersistenceRegressionTests(unittest.TestCase):
         self.assertEqual(store.status()["droppedWrites"], 1)
         self.assertEqual(self.hourly(), expected)
         self.assertEqual(store.load(20, 20).gpu_history[("gpu-01", "GPU-1")], (point,))
+
+    def test_unavailable_rollups_stay_reported_after_other_writes(self) -> None:
+        # The startup reason lasts for the process: a later successful history
+        # write must not report the store healthy while GPU samples are still
+        # rejected, and the rejection names that reason.
+        store = self.store()
+        store.close()
+        with mock.patch(
+            "mocop.persistence.ensure_rollups",
+            return_value="hourly rollups wait for retention to free space",
+        ):
+            store = self.store()
+        with closing(store._connect()) as connection:
+            history = _HistoryWrite("gpu-01", history_point(utc_text(self.now), 10))
+            self.assertTrue(store._commit_batch(connection, (history,)))
+            self.assertEqual(
+                store.status()["lastError"],
+                "hourly rollups wait for retention to free space",
+            )
+            self.assertFalse(store.status()["healthy"])
+            gpu = _GpuTelemetryWrite("gpu-01", (gpu_point(utc_text(self.now), 90),), ())
+            self.assertFalse(store._commit_batch(connection, (gpu,)))
+            self.assertEqual(
+                store.status()["lastError"],
+                "hourly rollups wait for retention to free space",
+            )
+
+    def test_rollup_pruning_keeps_the_hour_that_straddles_the_cutoff(self) -> None:
+        # A report over the full rollup retention starts at the cutoff's own
+        # hour; that bucket must survive until the whole hour has expired.
+        now = datetime(2026, 12, 13, 17, 44, 35, tzinfo=timezone.utc)
+        cutoff_hour = now - timedelta(hours=ROLLUP_RETENTION_HOURS)
+        kept = utc_text(cutoff_hour.replace(minute=0, second=0))
+        expired = utc_text(cutoff_hour.replace(minute=0, second=0) - timedelta(hours=1))
+        store = self.store()
+        store.close()
+        with closing(sqlite3.connect(self.path)) as connection:
+            for hour in (kept, expired):
+                connection.execute(
+                    "INSERT INTO gpu_hourly VALUES "
+                    "('gpu-01', 'GPU-1', ?, 1, 1, 1, 90.0, 1, 1.0, 2.0)",
+                    (hour,),
+                )
+            prune_rollups(connection, now, retention_hours=24)
+            hours = [
+                row[0] for row in connection.execute("SELECT hour FROM gpu_hourly")
+            ]
+        self.assertEqual(hours, [kept])
+
+    def test_only_a_full_database_postpones_the_rollups(self) -> None:
+        # "Wait for retention" turns GPU sample writes off until restart; a
+        # schema conflict would never clear that way, so it must surface.
+        store = self.store()
+        store.close()
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.execute("DROP TABLE gpu_hourly")
+            connection.execute("CREATE TABLE gpu_hourly (host TEXT, hour TEXT)")
+            with self.assertRaises(sqlite3.OperationalError):
+                ensure_rollups(connection, 10.0)
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.execute("DROP TABLE gpu_hourly")
+            connection.commit()
+            connection.execute("VACUUM")  # no free page left to reuse
+            page_count = connection.execute("PRAGMA page_count").fetchone()[0]
+            connection.execute(f"PRAGMA max_page_count = {page_count}")
+            self.assertEqual(
+                ensure_rollups(connection, 10.0),
+                "hourly rollups wait for retention to free space",
+            )
 
     def test_unavailable_rollups_reject_only_the_gpu_write_of_a_batch(self) -> None:
         # The writer batches whatever is queued; a GPU write that rollups

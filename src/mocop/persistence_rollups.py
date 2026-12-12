@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from .models import utc_iso
+from .persistence_space import is_size_error
 from .persistence_transitions import decode_process_rows, emission_order
 from .persistence_validation import PROCESS_ROW_FILTER
 from .reports import ReportInputs
@@ -92,7 +93,12 @@ def ensure_rollups(connection: sqlite3.Connection, busy_pct: float) -> str | Non
             ]
             since = latest if isinstance(latest, str) else ""
             connection.execute(ROLLUP_BACKFILL, (busy_pct, since))
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # Only a full database clears as retention frees pages; any other
+        # failure (a conflicting table, a locked file) must not silently turn
+        # GPU sample writes off for the life of the process.
+        if not is_size_error(exc):
+            raise
         return "hourly rollups wait for retention to free space"
     return None
 
@@ -137,18 +143,18 @@ def upsert_rollups(
     )
 
 
-def prune_rollups(connection: sqlite3.Connection, retention_hours: int) -> None:
-    cutoff = datetime.now(timezone.utc) - timedelta(
-        hours=max(retention_hours, ROLLUP_RETENTION_HOURS)
-    )
-    connection.execute(
-        "DELETE FROM gpu_retired_memory WHERE hour < ?",
-        (utc_iso(cutoff),),
-    )
-    connection.execute(
-        "DELETE FROM gpu_hourly WHERE hour < ?",
-        (utc_iso(cutoff),),
-    )
+def prune_rollups(
+    connection: sqlite3.Connection, now: datetime, retention_hours: int
+) -> None:
+    """Delete hour buckets that ended before the rollup retention cutoff.
+
+    Buckets are keyed by their start, so the cutoff is floored to its hour:
+    the bucket that straddles it still holds retained samples.
+    """
+    since = now - timedelta(hours=max(retention_hours, ROLLUP_RETENTION_HOURS))
+    cutoff = utc_iso(since.replace(minute=0, second=0, microsecond=0))
+    connection.execute("DELETE FROM gpu_retired_memory WHERE hour < ?", (cutoff,))
+    connection.execute("DELETE FROM gpu_hourly WHERE hour < ?", (cutoff,))
 
 
 def load_report_inputs(

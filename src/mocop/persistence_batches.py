@@ -15,6 +15,7 @@ from .persistence_records import (
     _IncidentWrite,
     _Write,
 )
+from .persistence_space import is_size_error
 
 if TYPE_CHECKING:
     from .persistence import SqliteTelemetryPersistence
@@ -25,7 +26,7 @@ def commit_batch(
     connection: sqlite3.Connection,
     writes: tuple[_Write, ...],
 ) -> bool:
-    from .persistence import _is_size_error, datetime
+    from .persistence import datetime
 
     # Without companion metadata, incident and GPU writes cannot be stored, and
     # without rollups neither can GPU samples; reject only those writes so the
@@ -62,10 +63,10 @@ def commit_batch(
                     written_records += self._write(
                         connection,
                         item,
-                        self._busy_pct if self._rollups_enabled else None,
+                        self._busy_pct,
                     )
         except sqlite3.Error as exc:
-            if not pruned and _is_size_error(exc):
+            if not pruned and is_size_error(exc):
                 # Expired records may free enough space; retry this batch
                 # once after pruning instead of dropping it outright.
                 pruned = True
@@ -79,12 +80,12 @@ def commit_batch(
         with self._status_lock:
             self._written_records += written_records
             self._dropped_writes += dropped_writes + rejected
+            # Writes are rejected only while degraded; that reason outlasts
+            # any one batch, and a retention drop is this batch's own news.
             self._last_error = (
-                "history database write failed"
-                if rejected
-                else "history write outside retention window"
-                if dropped_writes
-                else None
+                "history write outside retention window"
+                if dropped_writes and not rejected
+                else self._degraded
             )
         return not rejected
 

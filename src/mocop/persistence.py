@@ -43,6 +43,7 @@ from .persistence_space import (
     _free_pages,
     _rebuild_file,
     _reclaim_free_pages,
+    is_size_error,
 )
 from .persistence_writes import (
     _GpuTelemetryWrite,
@@ -54,20 +55,13 @@ from .persistence_writes import (
 )
 from .reports import ReportInputs
 
-# Keep the released v3 process_events table byte-for-byte compatible.  Older
+# The released v3 process_events table stays byte-for-byte compatible: older
 # writers use positional INSERTs, so even an appended nullable column would
-# break package rollback.  Same-timestamp transitions are ordered
-# deterministically at read time, with ``stopped`` before ``started``.
+# break package rollback. Without a sequence column, same-second transitions
+# get their emission order back at read time (``emission_order``).
 _QUEUE_CAPACITY = 4096
 _WRITE_BATCH_SIZE = 128
 _PRUNE_INTERVAL_SECONDS = 60.0
-_SQLITE_FULL_ERRORCODE = 13  # sqlite3.SQLITE_FULL is unavailable on Python 3.10
-
-
-def _is_size_error(exc: sqlite3.Error) -> bool:
-    if getattr(exc, "sqlite_errorcode", None) == _SQLITE_FULL_ERRORCODE:
-        return True
-    return "full" in str(exc).lower()
 
 
 @dataclass(slots=True)
@@ -113,6 +107,9 @@ class SqliteTelemetryPersistence:
         self._written_records = 0
         self._incident_criteria: CriteriaCache = {}
         self._last_error: str | None = None
+        # Why companion or rollup writes stay off for this process; reported
+        # until restart, and the reason a rejected write gives.
+        self._degraded: str | None = None
         self._prepare_database()
         self._writer = threading.Thread(
             target=self._write_loop,
@@ -305,6 +302,7 @@ class SqliteTelemetryPersistence:
                     else "hourly rollups wait for retention to free space"
                 )
                 self._rollups_enabled = rollup_error is None
+                self._degraded = rollup_error
                 if rollup_error is not None:
                     self._set_error(rollup_error)
             self._path.chmod(0o600)
@@ -417,7 +415,7 @@ class SqliteTelemetryPersistence:
                 if cutoff is not None:
                     prune_gpu(connection, gpu_cutoff(connection, cutoff))
         except sqlite3.OperationalError as exc:
-            if not _is_size_error(exc):
+            if not is_size_error(exc):
                 raise
             return len(companion_tables(connection)) == 4
         for statement in COMPANION_INDEX_STATEMENTS:
@@ -545,10 +543,8 @@ class SqliteTelemetryPersistence:
         *,
         reclaim_pages: int = _VACUUM_PAGES_PER_PRUNE,
     ) -> str:
-        cutoff = datetime.now(timezone.utc) - timedelta(
-            hours=self._config.retention_hours
-        )
-        cutoff_text = utc_iso(cutoff)
+        now = datetime.now(timezone.utc)
+        cutoff_text = utc_iso(now - timedelta(hours=self._config.retention_hours))
         connection.execute("DELETE FROM history WHERE observed_at < ?", (cutoff_text,))
         prune_incidents(connection, cutoff_text, companions=self._companions_enabled)
         if self._companions_enabled:
@@ -559,7 +555,7 @@ class SqliteTelemetryPersistence:
             "DELETE FROM process_events WHERE observed_at < ?", (cutoff_text,)
         )
         if self._rollups_enabled:
-            prune_rollups(connection, self._config.retention_hours)
+            prune_rollups(connection, now, self._config.retention_hours)
         if reclaim_pages > 0:
             _reclaim_free_pages(connection, reclaim_pages)
         return cutoff_text
