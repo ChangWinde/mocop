@@ -31,6 +31,14 @@ from .probe import (
 _SSH_G_MAX_OUTPUT_BYTES = 262_144
 _SSH_ROUTE_KEYS = frozenset({"proxycommand", "proxyjump"})
 _NONE_OPTIONS = frozenset({"", "none"})
+
+
+def ssh_option_set(value: str | None) -> bool:
+    """Whether an ``ssh -G`` value configures anything: OpenSSH reports an
+    unset ProxyJump, ProxyCommand, or ControlPath as absent or ``none``."""
+    return (value or "").strip().lower() not in _NONE_OPTIONS
+
+
 _TRAILING_NUMERIC_ALIAS = re.compile(r"^(.+?)[-_.]?\d+$")
 
 
@@ -274,7 +282,7 @@ def _ssh_proxy_jumps(options: list[tuple[str, str]]) -> list[str] | None:
                 proxy_command = True
             elif name.lower() == "proxyjump":
                 jump = value
-    return [] if jump is None or jump.lower() in _NONE_OPTIONS else jump.split(",")
+    return jump.split(",") if ssh_option_set(jump) else []
 
 
 class OpenSshRouteResolver:
@@ -304,10 +312,10 @@ class OpenSshRouteResolver:
             return None
         aliases = _known_alias_index(known_aliases)
         proxy_jump = options.get("proxyjump", "").strip()
-        if proxy_jump.lower() not in _NONE_OPTIONS:
+        if ssh_option_set(proxy_jump):
             return _proxy_jump_route(alias, proxy_jump, aliases)
         proxy_command = options.get("proxycommand", "").strip()
-        if proxy_command.lower() not in _NONE_OPTIONS:
+        if ssh_option_set(proxy_command):
             return _proxy_command_route(alias, proxy_command, aliases)
         return SshRoute("direct")
 

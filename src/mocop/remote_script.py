@@ -503,5 +503,7 @@ _REMOTE_SCRIPTS = {
 }
 
 
-def _remote_script(workload_mode: str, process_enabled: bool = True) -> str:
-    return _REMOTE_SCRIPTS[(_WORKLOAD_TIERS.get(workload_mode, 2), process_enabled)]
+def _remote_script(workload_mode: str, process_enabled: bool) -> str:
+    # The configuration loader admits only these modes; an unknown one is a
+    # programming error, never a reason to read process environments.
+    return _REMOTE_SCRIPTS[(_WORKLOAD_TIERS[workload_mode], process_enabled)]

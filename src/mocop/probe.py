@@ -22,11 +22,9 @@ from .models import (
 )
 from .nvidia_csv import (
     _UNAVAILABLE,
-    _csv_rows,
     _finite_number,
     _required_number,
     parse_nvidia_combined_csv,
-    parse_nvidia_health_csv,
     parse_nvidia_processes_csv,
     parse_nvidia_smi_csv,
 )
@@ -40,7 +38,6 @@ from .probe_process import (
     _BoundedProcessResult as _BoundedProcessResult,
 )
 from .remote_script import (
-    _COMBINED_QUERY_FIELDS,
     _PROTOCOL_PREFIX,
     _SUPPORTED_PROTOCOL_VERSIONS,
     _remote_script,
@@ -192,7 +189,6 @@ def _parse_resource_payload(payload: str) -> _ParsedResource:
     psi_rows: list[list[str]] = []
     gpu_lines: list[str] = []
     process_lines: list[str] = []
-    health_lines: list[str] = []
     workload_lines: list[str] = []
     gpu_message: str | None = None
     processes_available = True
@@ -335,11 +331,12 @@ def _parse_resource_payload(payload: str) -> _ParsedResource:
                 process_lines.append(line)
             continue
         if in_health:
+            # The fixed script writes only this marker here, when the combined
+            # GPU and health query was not the one that ran.
             if line.startswith("GPU_HEALTH_ERROR\t"):
                 health_available = False
-                health_lines.clear()
-            elif line.strip() and health_available:
-                health_lines.append(line)
+            elif line.strip():
+                raise ValueError("resource payload has unexpected GPU health records")
             continue
         if in_workloads:
             if line.strip():
@@ -467,20 +464,10 @@ def _parse_resource_payload(payload: str) -> _ParsedResource:
     if disks_hung and disks:
         raise ValueError("resource payload has disk records beside DISKS_HUNG")
     gpu_payload = "\n".join(gpu_lines)
-    first_gpu_row = next(
-        (
-            row
-            for row in _csv_rows(gpu_payload)
-            if row and any(cell.strip() for cell in row)
-        ),
-        None,
-    )
-    inline_health: dict[str, GpuHealthMetrics] = {}
+    health: dict[str, GpuHealthMetrics] = {}
     try:
-        if first_gpu_row is not None and len(first_gpu_row) == len(
-            _COMBINED_QUERY_FIELDS
-        ):
-            gpus, inline_health = parse_nvidia_combined_csv(gpu_payload)
+        if health_available:
+            gpus, health = parse_nvidia_combined_csv(gpu_payload)
         else:
             gpus = parse_nvidia_smi_csv(gpu_payload)
     except ValueError:
@@ -488,8 +475,11 @@ def _parse_resource_payload(payload: str) -> _ParsedResource:
         # CPU/memory/disk sample survives; expected-count incidents then point
         # at the GPUs instead of a false whole-host collection failure.
         gpus = ()
-        inline_health = {}
+        health = {}
         gpu_message = "nvidia-smi output was malformed"
+        # With no GPUs to attach them to, this cycle's process rows cannot
+        # count as an authoritative (idle) sample; the next cycle retries.
+        processes_available = False
     if processes_sampled and processes_available:
         try:
             processes = parse_nvidia_processes_csv("\n".join(process_lines))
@@ -520,15 +510,6 @@ def _parse_resource_payload(payload: str) -> _ParsedResource:
             for process in processes.get(uuid, ())
         )
 
-    health = inline_health
-    if inline_health and health_lines:
-        raise ValueError("resource payload has conflicting GPU health records")
-    if health_available and not inline_health:
-        try:
-            health = parse_nvidia_health_csv("\n".join(health_lines))
-        except ValueError:
-            # Health is additive; an unsupported field must not hide base metrics.
-            health = {}
     gpus = tuple(
         replace(
             gpu,
@@ -595,6 +576,62 @@ def _gpu_activity(gpus: tuple[GpuMetrics, ...], thresholds: ThresholdConfig) -> 
         if (used / total) * 100 >= thresholds.gpu_idle_memory_pct:
             return True
     return False
+
+
+SERVER_ALIVE_COUNT_MAX = 2
+
+
+def probe_timeout_seconds(config: MonitorConfig, host: str) -> float:
+    """The probe timeout for ``host``: its override, else the global one."""
+    override = config.host_override(host)
+    if override is not None and override.probe_timeout_seconds is not None:
+        return override.probe_timeout_seconds
+    return config.probe_timeout_seconds
+
+
+def keepalive_interval_seconds(config: MonitorConfig) -> int:
+    """ServerAliveInterval for every probe connection.
+
+    A dead transport must never consume the whole probe budget: two
+    unanswered keepalives bound silent-death detection near the operator's
+    connect tolerance instead of probe_timeout_seconds.
+    """
+    return max(2, config.connect_timeout_seconds // 2)
+
+
+def ssh_command(
+    config: MonitorConfig, host: str, remote_args: list[str], *, fresh: bool = False
+) -> list[str]:
+    """The production ssh argv: non-interactive, bounded, host key enforced.
+
+    ``fresh`` bypasses any shared ControlMaster for this one connection.
+    """
+    command = [
+        "ssh",
+        "-F",
+        str(config.ssh_config),
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "NumberOfPasswordPrompts=0",
+        "-o",
+        f"ConnectTimeout={config.connect_timeout_seconds}",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        f"ServerAliveInterval={keepalive_interval_seconds(config)}",
+        "-o",
+        f"ServerAliveCountMax={SERVER_ALIVE_COUNT_MAX}",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "LogLevel=ERROR",
+        "--",
+        host,
+        *remote_args,
+    ]
+    return force_fresh_transport(command) if fresh else command
 
 
 class OpenSshLinuxResourceProbe:
@@ -859,40 +896,7 @@ class OpenSshLinuxResourceProbe:
             raise ValueError(f"unsafe SSH alias: {host!r}")
 
         local = config.local_host == host
-        # A dead transport must never consume the whole probe budget: two
-        # unanswered keepalives bound silent-death detection near the
-        # operator's connect tolerance instead of probe_timeout_seconds.
-        keepalive_interval = max(2, config.connect_timeout_seconds // 2)
-        command = (
-            ["sh", "-s"]
-            if local
-            else [
-                "ssh",
-                "-F",
-                str(config.ssh_config),
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "NumberOfPasswordPrompts=0",
-                "-o",
-                f"ConnectTimeout={config.connect_timeout_seconds}",
-                "-o",
-                "ConnectionAttempts=1",
-                "-o",
-                f"ServerAliveInterval={keepalive_interval}",
-                "-o",
-                "ServerAliveCountMax=2",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "LogLevel=ERROR",
-                "--",
-                host,
-                "sh",
-                "-s",
-            ]
-        )
+        command = ["sh", "-s"] if local else ssh_command(config, host, ["sh", "-s"])
         started = time.monotonic()
         process_sampled = self._processes_due(
             host,
@@ -900,12 +904,7 @@ class OpenSshLinuxResourceProbe:
             config.gpu_process_poll_interval_seconds,
             config.workloads.mode,
         )
-        override = config.host_override(host)
-        timeout_seconds = (
-            override.probe_timeout_seconds
-            if override and override.probe_timeout_seconds is not None
-            else config.probe_timeout_seconds
-        )
+        timeout_seconds = probe_timeout_seconds(config, host)
         deadline = started + timeout_seconds
         script = _remote_script(config.workloads.mode, process_sampled)
         transport_retries = 0

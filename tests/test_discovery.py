@@ -315,6 +315,22 @@ class DiscoveryTests(unittest.TestCase):
 
         self.assertEqual(OpenSshConfigHostSource().aliases(config), ("direct",))
 
+    def test_include_glob_skips_directories_like_openssh(self) -> None:
+        # `ssh -G` (OpenSSH 8.9) reads the files a glob matches and ignores
+        # a matched directory; refusing it stopped discovery for every host.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "conf.d" / "archive").mkdir(parents=True)
+        (root / "conf.d" / "a.conf").write_text("Host alpha\n", encoding="utf-8")
+        ssh_config = root / "config"
+        ssh_config.write_text(f"Include {root}/conf.d/*\nHost beta\n", encoding="utf-8")
+
+        self.assertEqual(
+            OpenSshConfigHostSource().aliases(self._config(ssh_config)),
+            ("alpha", "beta"),
+        )
+
     def test_invalid_include_home_is_a_bounded_discovery_error(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

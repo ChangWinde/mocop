@@ -36,7 +36,7 @@ from .probe import (
 )
 from .remote_script import _COMBINED_QUERY_FIELDS, _HUNG_PROCESS_GUARD
 from .ssh_failures import classify_ssh_failure
-from .ssh_topology import resolve_ssh_options
+from .ssh_topology import resolve_ssh_options, ssh_option_set
 
 _SSH_G_TIMEOUT_SECONDS = 10
 
@@ -57,8 +57,8 @@ def _refuse(message: str, code: str, as_json: bool, stdout: TextIO) -> int:
 
 
 _PROBE_MAX_OUTPUT_BYTES = 65_536
-_REUSE_MODES = frozenset({"auto", "autoask", "yes", "ask"})
-_SERVER_ALIVE_COUNT_MAX = 2
+# `ssh -G` prints ControlMaster yes as "true".
+_REUSE_MODES = frozenset({"auto", "autoask", "true", "yes", "ask"})
 _CONTROL_PERSIST_MARGIN_SECONDS = 2.0
 _BUDGET_EXHAUSTED = "host diagnosis time budget exhausted"
 _PROFILE_MARKER = "MOCOP_PROFILE_V3"
@@ -104,14 +104,6 @@ printf '__MARKER__\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t0" "$t1" "$t2" "$nvidia_status"
 )
 
 
-def _effective_probe_timeout_seconds(alias: str, config: MonitorConfig) -> float:
-    """Per-host effective probe timeout, matching the production probe."""
-    override = config.host_override(alias)
-    if override is not None and override.probe_timeout_seconds is not None:
-        return override.probe_timeout_seconds
-    return config.probe_timeout_seconds
-
-
 def _effective_poll_interval_seconds(alias: str, config: MonitorConfig) -> float:
     """Per-host effective collection interval, matching the scheduler."""
     override = config.host_override(alias)
@@ -120,24 +112,18 @@ def _effective_poll_interval_seconds(alias: str, config: MonitorConfig) -> float
     return config.poll_interval_seconds
 
 
-def _keepalive_interval_seconds(config: MonitorConfig) -> int:
-    """Mirror the production probe's ServerAliveInterval derivation."""
-    return max(2, config.connect_timeout_seconds // 2)
-
-
 def _host_budget_seconds(
-    alias: str, config: MonitorConfig, *, collect: bool = False
+    alias: str, config: MonitorConfig, *, profile: bool = False, collect: bool = False
 ) -> float:
     """Bound one host's total diagnosis time.
 
-    The budget covers alias resolution plus three connection-bound stages
-    (cold, reuse, profile) at the host's effective probe timeout, and one
-    more stage when a production collection run (--probe) is requested.
+    The budget covers alias resolution plus one probe timeout for each
+    connection-bound stage that may run: cold, reuse warm-up, and timed
+    reuse, then --profile and the production collection run (--probe) when
+    requested.
     """
-    stages = 4 if collect else 3
-    return _SSH_G_TIMEOUT_SECONDS + stages * _effective_probe_timeout_seconds(
-        alias, config
-    )
+    stages = 3 + profile + collect
+    return _SSH_G_TIMEOUT_SECONDS + stages * probe.probe_timeout_seconds(config, alias)
 
 
 def _stage_timeout(deadline: float, stage_timeout_seconds: float) -> float | None:
@@ -164,31 +150,7 @@ def _run_remote(
     Returns (latency_ms, completed, failure_reason). The failure reason is
     set only for local failures: spawn errors, timeouts, and output limits.
     """
-    command = [
-        "ssh",
-        "-F",
-        str(config.ssh_config),
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "NumberOfPasswordPrompts=0",
-        "-o",
-        f"ConnectTimeout={config.connect_timeout_seconds}",
-        "-o",
-        "ConnectionAttempts=1",
-        "-o",
-        f"ServerAliveInterval={_keepalive_interval_seconds(config)}",
-        "-o",
-        f"ServerAliveCountMax={_SERVER_ALIVE_COUNT_MAX}",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "LogLevel=ERROR",
-    ]
-    if not reuse:
-        command += ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
-    command += ["--", alias, *remote_args]
+    command = probe.ssh_command(config, alias, list(remote_args), fresh=not reuse)
     started = time.monotonic()
     try:
         completed = probe._run_bounded_process(
@@ -399,7 +361,7 @@ def _reuse_findings(
     socket_directory: str | None = None
     socket_directory_mode: str | None = None
     if reuse_enabled:
-        if not socket_path or socket_path.lower() == "none":
+        if not ssh_option_set(socket_path):
             warnings.append("ControlMaster is enabled but no ControlPath is configured")
         else:
             socket_directory = os.path.dirname(socket_path) or "."
@@ -474,7 +436,7 @@ def _diagnose_host(
 ) -> dict[str, object]:
     if budget_seconds is None:
         budget_seconds = _host_budget_seconds(
-            alias, config, collect=collection_probe is not None
+            alias, config, profile=profile, collect=collection_probe is not None
         )
     deadline = time.monotonic() + budget_seconds
     report: dict[str, object] = {"alias": alias, "warnings": []}
@@ -507,15 +469,17 @@ def _diagnose_host(
     )
     report["reuse"] = reuse
     warnings.extend(reuse_warnings)
-    report["proxyJump"] = bool(options.get("proxyjump") or options.get("proxycommand"))
+    report["proxyJump"] = ssh_option_set(options.get("proxyjump")) or ssh_option_set(
+        options.get("proxycommand")
+    )
     control_path = options.get("controlpath", "")
-    if control_path and control_path.lower() != "none":
+    if ssh_option_set(control_path):
         # Internal only: run_doctor compares expanded paths across aliases
         # and strips this key before any report is written.
         report["_controlPath"] = control_path
 
     if probe_connection:
-        probe_timeout = _effective_probe_timeout_seconds(alias, config)
+        probe_timeout = probe.probe_timeout_seconds(config, alias)
         report["probeTimeoutSeconds"] = probe_timeout
 
         def timed_probe(*, reuse_connection: bool) -> tuple[float | None, str | None]:
@@ -539,10 +503,11 @@ def _diagnose_host(
         reuse_ms, reuse_failure = timed_probe(reuse_connection=True)
         report["coldLatencyMs"] = cold_ms
         report["reuseLatencyMs"] = reuse_ms
-        failure = cold_failure if cold_ms is None else reuse_failure
         report["reachable"] = cold_ms is not None or reuse_ms is not None
-        if not report["reachable"] and failure:
-            warnings.append(f"unreachable: {failure}")
+        if not report["reachable"] and cold_failure:
+            warnings.append(f"unreachable: {cold_failure}")
+        elif reuse_ms is None and reuse_failure:
+            warnings.append(f"reuse failed: {reuse_failure}")
         if profile and report["reachable"]:
             profile_timeout = _stage_timeout(deadline, probe_timeout)
             if profile_timeout is None:
@@ -599,7 +564,7 @@ def _installed_package_dir(python_path: Path) -> Path | None:
 
 
 def _newest_package_mtime(python_path: Path) -> float | None:
-    """Return the newest file mtime inside the installed mocop package.
+    """Return the newest source or asset mtime inside the installed package.
 
     The unit's own interpreter locates the real installation (pip --user,
     dist-packages, and editable installs included); the fixed virtualenv
@@ -614,7 +579,9 @@ def _newest_package_mtime(python_path: Path) -> float | None:
     newest: float | None = None
     for directory in package_dirs:
         for entry in directory.rglob("*"):
-            if not entry.is_file():
+            # Any interpreter importing the package may rewrite bytecode
+            # caches later; they say nothing about installed code.
+            if not entry.is_file() or "__pycache__" in entry.parent.parts:
                 continue
             mtime = entry.stat().st_mtime
             if newest is None or mtime > newest:
@@ -763,7 +730,7 @@ def run_doctor(
             stdout,
         )
     try:
-        monitored_hosts = OpenSshConfigHostSource().hosts(config)
+        discovery = OpenSshConfigHostSource().discovery(config)
     except (OSError, ValueError) as exc:
         return _refuse(
             f"host discovery failed: {exc}",
@@ -771,6 +738,7 @@ def run_doctor(
             as_json,
             stdout,
         )
+    monitored_hosts = discovery.hosts
     if host_filter:
         unknown = tuple(host for host in host_filter if host not in monitored_hosts)
         if unknown:
@@ -788,12 +756,12 @@ def run_doctor(
     )
     remote_hosts = tuple(host for host in selected_hosts if host != selected_local_host)
 
-    keepalive_interval = _keepalive_interval_seconds(config)
+    keepalive_interval = probe.keepalive_interval_seconds(config)
     transport = {
         "connectTimeoutSeconds": config.connect_timeout_seconds,
         "probeTimeoutSeconds": config.probe_timeout_seconds,
         "serverAliveIntervalSeconds": keepalive_interval,
-        "serverAliveCountMax": _SERVER_ALIVE_COUNT_MAX,
+        "serverAliveCountMax": probe.SERVER_ALIVE_COUNT_MAX,
     }
     reports: list[dict[str, object]] = []
     # One shared probe instance is the production arrangement: the monitor
@@ -859,6 +827,7 @@ def run_doctor(
             "ok": not failed,
             "transportDiscipline": transport,
             "localHost": selected_local_host,
+            "discoveryWarnings": list(discovery.warnings),
             "hosts": reports,
             "status": "ok" if not failed else "failed",
         }
@@ -870,9 +839,11 @@ def run_doctor(
         stdout.write(
             "probe transport: ConnectTimeout="
             f"{transport['connectTimeoutSeconds']}s "
-            f"ServerAlive={keepalive_interval}sx{_SERVER_ALIVE_COUNT_MAX} "
+            f"ServerAlive={keepalive_interval}sx{probe.SERVER_ALIVE_COUNT_MAX} "
             f"probe timeout {transport['probeTimeoutSeconds']}s\n"
         )
+        for warning in discovery.warnings:
+            stdout.write(f"discovery: {warning}\n")
         if selected_local_host:
             stdout.write(f"{selected_local_host}: local target, SSH not used\n")
         for report in reports:

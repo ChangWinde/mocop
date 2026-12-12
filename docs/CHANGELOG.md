@@ -65,6 +65,24 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- A process whose name starts with `"` no longer blanks its host's process
+  view. `nvidia-smi` does not quote CSV fields, and the parser read the quote
+  as CSV syntax: the host's process sample failed every cycle, or a quoted
+  name swallowed the rows after it. Names are now taken verbatim, including
+  quotes and newlines.
+- An SSH `Include` glob that matches a directory no longer stops discovery
+  of every host; the directory is skipped, as `ssh` itself does.
+- A cycle with malformed GPU rows no longer stores its process rows as an
+  idle sample. That cleared the forced retry and stretched the next process
+  query.
+- `mocop doctor` reads `controlmaster true`, the `ssh -G` spelling of
+  `ControlMaster yes`, as reuse enabled, and `proxyjump none` as a direct
+  route. It lists discovery warnings (`discoveryWarnings` in `--json`), such
+  as an alias whose route `ssh -G` could not resolve, and reports why a
+  reused connection failed when the cold one succeeded.
+- `mocop doctor` no longer reports `staleCode` after an interpreter writes
+  bytecode into the installed package, and its per-host time budget now
+  counts the `--profile` stage.
 - `mocop api` ignores `http_proxy` and the other proxy variables. With one
   set, the request and its `Authorization: Bearer` header went to the proxy
   instead of the local listener.

@@ -16,8 +16,9 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from mocop.config import HostOverrideConfig, MonitorConfig, ThresholdConfig
+from mocop.config_integrations import _WORKLOAD_MODES
 from mocop.incidents import ThresholdIncidentPolicy
-from mocop.models import GpuHealthMetrics, GpuMetrics, ProbeResult
+from mocop.models import GpuMetrics, ProbeResult
 from mocop.probe import (
     OpenSshLinuxResourceProbe,
     _ActiveProcessRegistry,
@@ -29,7 +30,6 @@ from mocop.probe import (
     _remote_script,
     _run_bounded_process,
     parse_nvidia_combined_csv,
-    parse_nvidia_health_csv,
     parse_nvidia_processes_csv,
     parse_nvidia_smi_csv,
     parse_workload_records,
@@ -38,6 +38,7 @@ from mocop.remote_script import (
     _COMBINED_QUERY_FIELDS,
     _CONTAINER_IDENTITY_AWK,
     _PROCESS_QUERY_FIELDS,
+    _WORKLOAD_TIERS,
 )
 from mocop.ssh_failures import classify_ssh_failure
 
@@ -79,7 +80,9 @@ def resource_payload(
         "81920, 40960, 40960, 287.5, 400"
     ),
     process_payload: str = "GPU-abc, 4242, python, 2048",
-    health_payload: str = "GPU-abc, 0, No, No, Not Active, Not Active, Disabled",
+    # The fixed script marks a plain GPU query this way; an empty section
+    # means the combined GPU-and-health query ran.
+    health_payload: str = "GPU_HEALTH_ERROR\t1",
     workload_payload: str = "",
     disk_payload: str = "DISK\t/dev/sda1\text4\t104857600\t52428800\t52428800\t50\t/",
 ) -> str:
@@ -373,33 +376,28 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(len(gpus), 1)
         self.assertEqual(gpus[0].processes[0].pid, 4242)
         self.assertEqual(gpus[0].processes[0].used_memory_mib, 2048)
-        self.assertEqual(
-            gpus[0].health,
-            GpuHealthMetrics(
-                ecc_uncorrected_volatile=0,
-                retired_pages_pending=False,
-                remapped_rows_pending=False,
-                thermal_slowdown=False,
-                power_brake_slowdown=False,
-                mig_mode="Disabled",
-            ),
-        )
+        # The default payload is the plain GPU query, which carries no health.
+        self.assertIsNone(gpus[0].health)
         self.assertIsNone(gpu_message)
 
-    def test_parses_gpu_health_and_isolates_optional_query_failure(self) -> None:
-        health = parse_nvidia_health_csv(
-            "GPU-a, 2, Yes, No, Active, Not Active, Enabled\n"
-            "GPU-b, [N/A], [N/A], [N/A], [N/A], [N/A], [N/A]\n"
-        )
-        self.assertEqual(health["GPU-a"].ecc_uncorrected_volatile, 2)
-        self.assertTrue(health["GPU-a"].retired_pages_pending)
-        self.assertTrue(health["GPU-a"].thermal_slowdown)
-        self.assertIsNone(health["GPU-b"].mig_mode)
+    def test_every_configurable_workload_mode_has_a_script_tier(self) -> None:
+        # _remote_script indexes the tier table, so the two sets must agree.
+        self.assertEqual(set(_WORKLOAD_TIERS), _WORKLOAD_MODES)
 
+    def test_plain_gpu_query_carries_no_health(self) -> None:
         _, gpus, _ = parse_linux_resource_payload(
             resource_payload(health_payload="GPU_HEALTH_ERROR\t2")
         )
         self.assertIsNone(gpus[0].health)
+
+        with self.assertRaisesRegex(ValueError, "unexpected GPU health records"):
+            parse_linux_resource_payload(
+                resource_payload(
+                    health_payload=(
+                        "GPU-abc, 0, No, No, Not Active, Not Active, Disabled"
+                    )
+                )
+            )
 
     def test_parses_combined_gpu_and_health_query(self) -> None:
         combined = (
@@ -440,16 +438,6 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "combined GPU columns"):
             parse_nvidia_combined_csv(combined + ", unexpected")
 
-        with self.assertRaisesRegex(ValueError, "health boolean"):
-            parse_nvidia_health_csv(
-                "GPU-a, 0, Maybe, No, Not Active, Not Active, Disabled"
-            )
-        with self.assertRaisesRegex(ValueError, "duplicate GPU health"):
-            parse_nvidia_health_csv(
-                "GPU-a, 0, No, No, Not Active, Not Active, Disabled\n"
-                "GPU-a, 0, No, No, Not Active, Not Active, Disabled"
-            )
-
         duplicate_index = combined + "\n" + combined.replace("GPU-abc", "GPU-def")
         with self.assertRaisesRegex(ValueError, "duplicate GPU indices"):
             parse_nvidia_combined_csv(duplicate_index)
@@ -458,18 +446,9 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate GPU indices"):
             parse_nvidia_smi_csv(base_row + "\n" + base_row)
 
-        _, gpus, _ = parse_linux_resource_payload(
-            resource_payload(
-                health_payload=(
-                    "GPU-abc, 0, Maybe, No, Not Active, Not Active, Disabled"
-                )
-            )
-        )
-        self.assertIsNone(gpus[0].health)
-
     def test_parses_and_bounds_gpu_compute_processes(self) -> None:
         processes = parse_nvidia_processes_csv(
-            'GPU-abc, 42, "python, trainer.py", 1024\n'
+            "GPU-abc, 42, python, trainer.py, 1024\n"
             "GPU-abc, 43, inference-server, [N/A]\n"
         )
 
@@ -479,6 +458,32 @@ class ProbeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "process PID"):
             parse_nvidia_processes_csv("GPU-abc, 0, python, 10")
+
+    def test_process_names_are_taken_verbatim_without_csv_quoting(self) -> None:
+        # nvidia-smi neither quotes nor escapes; it only turns a comma in a
+        # name into "?". These rows are its output (Ubuntu 22.04 driver,
+        # 2026-12-13, GPU UUID masked) for processes whose argv[0] is `"evil`,
+        # `py,evil "q`, and "nl<newline>GPU-fake, 7, x".
+        rows = (
+            'GPU-abc, 3128760, "evil, 386\n'
+            "GPU-abc, 3128762, victim_train.py, 386\n"
+            'GPU-abc, 3125484, py?evil "q, 386\n'
+            "GPU-abc, 3134979, nl\n"
+            "GPU-fake? 7? x, 386\n"
+        )
+
+        processes = parse_nvidia_processes_csv(rows)
+
+        self.assertEqual(list(processes), ["GPU-abc"])
+        self.assertEqual(
+            [(process.pid, process.name) for process in processes["GPU-abc"]],
+            [
+                (3128760, '"evil'),
+                (3128762, "victim_train.py"),
+                (3125484, 'py?evil "q'),
+                (3134979, "nl\nGPU-fake? 7? x"),
+            ],
+        )
 
     def test_parses_an_explicitly_skipped_process_sample(self) -> None:
         _, gpus, _ = parse_linux_resource_payload(
@@ -1344,7 +1349,7 @@ class ProbeTests(unittest.TestCase):
     def test_fixed_linux_script_collects_a_parseable_local_sample(self) -> None:
         completed = _run_bounded_process(
             ["sh", "-s"],
-            input_text=_remote_script("disabled"),
+            input_text=_remote_script("disabled", True),
             timeout_seconds=5,
             max_output_bytes=2_097_152,
             environment={**os.environ, "LC_ALL": "C"},
@@ -1932,6 +1937,9 @@ class ProbeTests(unittest.TestCase):
             executable.write_text(
                 "#!/bin/sh\n"
                 'case "$1" in\n'
+                # Refuse the combined health query, as drivers without those
+                # fields do, so the script falls back to the plain one.
+                "  --query-gpu=*ecc*) exit 6 ;;\n"
                 "  --query-gpu=*) printf '%s\\n' "
                 "'0, GPU-real, NVIDIA A100, 550.54, P0, 61, 93, 34, "
                 "81920, 40960, 40960, 287.5, 400' ;;\n"
@@ -1943,7 +1951,7 @@ class ProbeTests(unittest.TestCase):
             executable.chmod(0o700)
             completed = _run_bounded_process(
                 ["sh", "-s"],
-                input_text=_remote_script("identity"),
+                input_text=_remote_script("identity", True),
                 timeout_seconds=10,
                 max_output_bytes=2_097_152,
                 environment={
@@ -2052,6 +2060,21 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(message, "nvidia-smi output was malformed")
         self.assertGreater(raw.cpu_total_ticks, 0)
 
+    def test_malformed_gpu_rows_make_the_process_sample_unavailable(self) -> None:
+        # Without GPUs to attach them to, the process rows prove nothing: the
+        # cycle must not be stored as an authoritative idle sample, which
+        # would clear the forced retry and stretch the next process query.
+        parsed = _parse_resource_payload(
+            resource_payload(
+                gpu_payload="0, GPU-abc, NVIDIA A100, 999, P0",
+                process_payload="GPU-abc, 4242, python, 2048",
+            )
+        )
+
+        self.assertEqual(parsed.gpus, ())
+        self.assertTrue(parsed.processes_sampled)
+        self.assertFalse(parsed.processes_available)
+
     def test_parses_v7_workload_records_with_start_and_command(self) -> None:
         workloads = parse_workload_records(
             "WORKLOAD\t4242\tslurm\t9182\ttrain-llm\talice\tgpu-long\t\t"
@@ -2129,7 +2152,6 @@ class ProbeTests(unittest.TestCase):
                 protocol="MONITOR_V9",
                 gpu_payload=two,
                 process_payload="GPU-dup, 4242, python, 2048",
-                health_payload="",
             )
         )
 
@@ -2147,7 +2169,6 @@ class ProbeTests(unittest.TestCase):
                 protocol="MONITOR_V9",
                 gpu_payload=gpu,
                 process_payload="[N/A], 4242, python, 2048",
-                health_payload="",
             )
         )
 

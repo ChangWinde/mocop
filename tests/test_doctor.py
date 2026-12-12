@@ -16,6 +16,7 @@ from unittest.mock import patch
 from mocop import doctor
 from mocop.config import HostOverrideConfig, MonitorConfig, WorkloadConfig
 from mocop.diagnostics import diagnose_condition
+from mocop.discovery import HostDiscoverySnapshot
 from mocop.doctor import run_doctor
 from mocop.models import GpuMetrics, GpuProcess, ProbeResult, WorkloadMetadata
 from mocop.probe import _BoundedProcessResult, _ProcessOutputLimitExceeded
@@ -87,7 +88,8 @@ class FakeCollectionProbe:
 
 def ssh_g_output(
     *,
-    controlmaster: str = "no",
+    # `ssh -G` prints ControlMaster no/yes as false/true.
+    controlmaster: str = "false",
     controlpath: str = "none",
     controlpersist: str = "no",
     proxyjump: str | None = None,
@@ -174,6 +176,37 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(report["transportDiscipline"]["serverAliveIntervalSeconds"], 2)
         self.assertNotIn("192.0.2.10", output)
         self.assertNotIn("operator", output)
+
+    @patch("mocop.probe._run_bounded_process")
+    def test_reads_ssh_g_spellings_of_yes_and_none(self, run) -> None:
+        # OpenSSH 8.9 prints `ControlMaster yes` as `controlmaster true`;
+        # releases that print `proxyjump none` mean a direct route, as the
+        # topology resolver already reads it.
+        with tempfile.TemporaryDirectory() as directory:
+            socket_dir = Path(directory) / "sockets"
+            socket_dir.mkdir(mode=0o700)
+            run.side_effect = (
+                _BoundedProcessResult(
+                    0,
+                    stdout=ssh_g_output(
+                        controlmaster="true",
+                        controlpath=str(socket_dir / "probe@example:22"),
+                        controlpersist="600",
+                        proxyjump="none",
+                    ),
+                    stderr="",
+                ),
+                _BoundedProcessResult(0, stdout="", stderr=""),  # cold probe
+                _BoundedProcessResult(0, stdout="", stderr=""),  # reuse warm-up
+                _BoundedProcessResult(0, stdout="", stderr=""),  # timed reuse
+            )
+
+            code, output = self.run_doctor(config(), as_json=True)
+
+        self.assertEqual(code, 0)
+        host = json.loads(output)["hosts"][0]
+        self.assertTrue(host["reuse"]["reuseEnabled"])
+        self.assertFalse(host["proxyJump"])
 
     @patch("mocop.probe._run_bounded_process")
     def test_warns_when_connection_reuse_is_disabled(self, run) -> None:
@@ -502,6 +535,37 @@ class DoctorTests(unittest.TestCase):
         )
 
     @patch("mocop.probe._run_bounded_process")
+    def test_reports_why_discovery_left_an_alias_out(self, run) -> None:
+        # The service skips an alias whose route `ssh -G` cannot resolve; the
+        # doctor must say so instead of silently diagnosing the rest.
+        snapshot = HostDiscoverySnapshot(
+            aliases=("gpu-1", "gpu-2"),
+            eligible_aliases=("gpu-1", "gpu-2"),
+            hosts=("gpu-1",),
+            infrastructure_hosts=(),
+            host_groups=(),
+            topology=None,
+            warnings=("gpu-2: SSH route could not be resolved",),
+            mode="topology",
+        )
+        run.return_value = _BoundedProcessResult(0, stdout=ssh_g_output(), stderr="")
+        with patch.object(
+            doctor.OpenSshConfigHostSource, "discovery", return_value=snapshot
+        ):
+            _code, json_output = self.run_doctor(
+                config(), probe_connection=False, as_json=True
+            )
+            _code, text_output = self.run_doctor(config(), probe_connection=False)
+
+        self.assertEqual(
+            json.loads(json_output)["discoveryWarnings"],
+            ["gpu-2: SSH route could not be resolved"],
+        )
+        self.assertIn(
+            "discovery: gpu-2: SSH route could not be resolved\n", text_output
+        )
+
+    @patch("mocop.probe._run_bounded_process")
     def test_rejects_unsafe_alias_without_subprocess(self, run) -> None:
         code, output = self.run_doctor(
             config(hosts=("gpu-1;rm",)), probe_connection=False
@@ -722,6 +786,36 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("MOCOP_PROFILE_V3", profile_call.kwargs["input_text"])
 
     @patch("mocop.probe._run_bounded_process")
+    def test_reports_why_the_reused_connection_failed(self, run) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            socket_dir = Path(directory) / "sockets"
+            socket_dir.mkdir(mode=0o700)
+            run.side_effect = (
+                _BoundedProcessResult(
+                    0,
+                    stdout=ssh_g_output(
+                        controlmaster="auto",
+                        controlpath=str(socket_dir / "probe@example:22"),
+                        controlpersist="600",
+                    ),
+                    stderr="",
+                ),
+                _BoundedProcessResult(0, stdout="", stderr=""),  # cold probe
+                _BoundedProcessResult(0, stdout="", stderr=""),  # reuse warm-up
+                _BoundedProcessResult(255, stdout="", stderr="Permission denied"),
+            )
+
+            code, output = self.run_doctor(config(), as_json=True)
+
+        self.assertEqual(code, 0)
+        host = json.loads(output)["hosts"][0]
+        self.assertIsNone(host["reuseLatencyMs"])
+        self.assertTrue(
+            any(warning.startswith("reuse failed: ") for warning in host["warnings"]),
+            host["warnings"],
+        )
+
+    @patch("mocop.probe._run_bounded_process")
     def test_profile_is_skipped_when_transport_failed(self, run) -> None:
         run.side_effect = (
             _BoundedProcessResult(0, stdout=ssh_g_output(), stderr=""),
@@ -807,11 +901,16 @@ class DoctorTests(unittest.TestCase):
         code, _ = self.run_doctor(config(), probe_connection=False, collect=True)
         self.assertEqual(code, 2)
 
-    def test_collect_reserves_one_extra_budget_stage(self) -> None:
-        base = doctor._host_budget_seconds("gpu-1", config())
-        collecting = doctor._host_budget_seconds("gpu-1", config(), collect=True)
-        self.assertEqual(base, 10 + 3 * 12)
-        self.assertEqual(collecting, 10 + 4 * 12)
+    def test_budget_reserves_one_stage_per_requested_connection(self) -> None:
+        # Cold, reuse warm-up, and timed reuse always fit; --profile and
+        # --probe each add one probe timeout.
+        def budget(**flags: bool) -> float:
+            return doctor._host_budget_seconds("gpu-1", config(), **flags)
+
+        self.assertEqual(budget(), 10 + 3 * 12)
+        self.assertEqual(budget(collect=True), 10 + 4 * 12)
+        self.assertEqual(budget(profile=True), 10 + 4 * 12)
+        self.assertEqual(budget(profile=True, collect=True), 10 + 5 * 12)
 
     @patch("mocop.probe._run_bounded_process")
     def test_collection_probe_reports_production_summary(self, run) -> None:
@@ -1128,6 +1227,22 @@ class ServiceStalenessTests(unittest.TestCase):
             )
             old = time.time() - 10_000
             os.utime(package_file, (old, old))
+            result = self.staleness(unit, uptime=5_000.0, start_usec=1_000_000)
+
+        self.assertIsNotNone(result)
+        self.assertFalse(result["staleCode"])
+
+    def test_bytecode_written_after_start_is_not_new_code(self) -> None:
+        # Any interpreter that imports the package may write __pycache__
+        # later; only installed sources and assets say the code changed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = self.build_install(root)
+            package = root / "lib" / "python3.10" / "site-packages" / "mocop"
+            old = time.time() - 10_000
+            os.utime(package / "probe.py", (old, old))
+            (package / "__pycache__").mkdir()
+            (package / "__pycache__" / "probe.cpython-312.pyc").write_bytes(b"")
             result = self.staleness(unit, uptime=5_000.0, start_usec=1_000_000)
 
         self.assertIsNotNone(result)
