@@ -1,13 +1,14 @@
-// Node settings forms: a host's group and its maintenance window. Builds
-// forms through the injected factory and reports the operator's input through
-// callbacks; app.js owns the writes and the pending state.
+// Monitored-node settings: one row per host (identity badges and actions),
+// the host's group form, and its maintenance-window form. Builds nodes through
+// the injected factory and reports the operator's input through callbacks;
+// app.js owns the writes and the pending state.
 (() => {
   "use strict";
 
   const MAINTENANCE_DURATIONS = Object.freeze([[3600, "1 小时"], [14400, "4 小时"], [86400, "24 小时"], [604800, "7 天"]]);
   const DEFAULT_DURATION = "14400";
 
-  function create({ create: element }) {
+  function create({ create: element, shortTime }) {
     function input(attributes) {
       const field = element("input");
       Object.assign(field, { type: "text", ...attributes });
@@ -100,7 +101,62 @@
       return form;
     }
 
-    return Object.freeze({ MAINTENANCE_DURATIONS, groupForm, maintenanceForm });
+    // The "维护至" badge is reserved for a live window; a recurring plan gets its
+    // own badge, so an off-period plan reads as a schedule, not as a silence.
+    function identity({ host, action, local, group, maintenance }) {
+      const node = element("span", "inventory-host-name");
+      node.append(element("i", "status-dot online"), element("strong", "", host));
+      if (action === "remove" && local) node.append(element("small", "", "本机"));
+      if (group) node.append(element("small", "host-group-badge", group));
+      const cadence = maintenance?.cadence === "daily" ? "每日" : "每周";
+      if (maintenance?.active) {
+        const badge = element("small", "maintenance-badge", `维护至 ${shortTime(maintenance.until)}`);
+        badge.title = maintenance.recurring ? `${maintenance.reason}（${cadence}重复）` : maintenance.reason;
+        node.append(badge);
+      }
+      if (maintenance?.recurring) {
+        const plan = element("small", `maintenance-plan-badge${maintenance.active ? "" : " inactive"}`, `${cadence}维护计划`);
+        plan.title = `下次窗口至 ${shortTime(maintenance.until)} · ${maintenance.reason}`;
+        node.append(plan);
+      }
+      return node;
+    }
+
+    function actionButton(className, text, disabled, onClick) {
+      const button = element("button", `inventory-host-action${className ? ` ${className}` : ""}`, text);
+      button.type = "button";
+      button.disabled = disabled;
+      button.addEventListener("click", onClick);
+      return button;
+    }
+
+    // One host: badges, then "add" for a candidate, or group, maintenance,
+    // and a two-step remove for a monitored host.
+    function hostRow({ host, action, local, group, maintenance, configured, locked, pending, confirming, editing, on }) {
+      const row = element("div", "inventory-host");
+      row.dataset.host = host;
+      const actions = element("span", "inventory-host-actions");
+      if (action === "add") {
+        const add = actionButton("", pending ? "添加中" : "添加", locked, on.add);
+        add.setAttribute("aria-label", `添加节点 ${host}`);
+        actions.append(add);
+      } else {
+        if (configured) {
+          const groupButton = actionButton("group-action", group ? "调整分组" : "设置分组", locked, on.editGroup);
+          groupButton.setAttribute("aria-expanded", String(editing === "group"));
+          const maintenanceButton = actionButton("maintenance-action", maintenance ? "调整维护" : "设为维护", locked, on.editMaintenance);
+          maintenanceButton.setAttribute("aria-expanded", String(editing === "maintenance"));
+          actions.append(groupButton, maintenanceButton);
+        }
+        const remove = actionButton(confirming ? "confirm" : "", pending ? "移除中" : confirming ? "再次点击确认" : "移除", locked, on.remove);
+        remove.setAttribute("aria-label", confirming ? `确认移除节点 ${host}` : `移除节点 ${host}`);
+        actions.append(remove);
+      }
+      row.append(identity({ host, action, local, group, maintenance }), actions);
+      return row;
+    }
+
+    return Object.freeze({ MAINTENANCE_DURATIONS, hostRow, groupForm, maintenanceForm });
   }
 
   globalThis.MocopInventoryForms = Object.freeze({ create });

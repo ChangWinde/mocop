@@ -490,7 +490,7 @@ and is unit-tested in Node by `tests/<leaf>_test.mjs`:
 | `jobs-view.js` | the jobs table rows and their state labels |
 | `alerts-view.js` | alert rows by handling tab, the noise card, and the maintenance list |
 | `topology-view.js` | the connection-topology tree, built once per revision and refreshed with live host state |
-| `inventory-forms.js` | the host group and maintenance-window forms, with the draft that survives list rebuilds |
+| `inventory-forms.js` | monitored-node settings: each host's row (badges and actions), its group form, and its maintenance-window form with the draft that survives list rebuilds |
 
 A repository test compares the leaf directory with the static route table, the
 `index.html` script order, and `tests/<leaf>_test.mjs`, so a new leaf cannot be

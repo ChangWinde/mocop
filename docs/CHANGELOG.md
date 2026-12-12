@@ -65,6 +65,31 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- Dashboard requests without their own deadline now give up after 20 s. A
+  snapshot request stuck on a half-open connection held every recovery
+  attempt until the operating system's TCP timeout, because all callers share
+  one request.
+- The GPU table, the CSV export, and the "busy" and "has free GPUs" server
+  filters now use the same activity rule as the summary card. A GPU with no
+  utilization reading or no process sample reads "无读数" instead of "空闲",
+  and a host whose GPUs all hold memory at 0 % no longer counts as free.
+  Missing utilization or memory readings show "—" instead of "0%" and
+  "0 MiB".
+- On the find page, "复制 CUDA_VISIBLE_DEVICES" follows the requested GPU
+  count; after a smaller second request it kept copying the earlier list.
+- Changing the usage window while a utilization report loads no longer
+  keeps the old window's chart, and an open alerts or usage page now
+  refreshes its report every minute instead of only on entry.
+- An empty address (Back to `/`) and the 总览 link both return to the
+  fleet overview; before, the previous page or the selected host stayed.
+  Clicking a resolved transition on the alerts page and "全局查找" from a
+  GPU opened from the jobs page now land on the overview.
+- The alerts page updates as soon as incidents change, the jobs page's run
+  time advances every second, and the update pill shows its failed and busy
+  colors again.
+- Hidden pages no longer rebuild the overview or fetch its host history on
+  every snapshot.
+
 - The snapshot `stats.diskTotalMiB` and `stats.diskUsedMiB` now cover local
   filesystems only. Before, they also included every shared filesystem
   (NFS, Lustre, GPFS, FUSE), once per host that mounts it, so a cluster

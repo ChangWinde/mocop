@@ -116,7 +116,7 @@
       return migrated;
     }
 
-    return Object.freeze({ DEFAULTS, VALUES, STORAGE_KEY, LEGACY_STORAGE_KEY, validate, load, save });
+    return Object.freeze({ DEFAULTS, VALUES, STORAGE_KEY, LEGACY_STORAGE_KEY, backgroundVisibility, validate, load, save });
   }
 
   globalThis.MocopPreferences = Object.freeze({ create });

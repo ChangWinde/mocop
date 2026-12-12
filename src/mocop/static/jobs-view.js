@@ -36,6 +36,13 @@
       return job.memoryMiB > 0 ? `≥ ${memory(job.memoryMiB)}` : "未知";
     }
 
+    // The dashboard's one-second clock refreshes every [data-duration-since].
+    function runtimeCell(job) {
+      const cell = element("td", "", job.startedAt ? durationSince(job.startedAt) : "—");
+      if (job.startedAt) cell.dataset.durationSince = job.startedAt;
+      return cell;
+    }
+
     function row(job, { me, hostLabel, onOpen }) {
       const line = element("tr");
       line.dataset.job = job.key;
@@ -52,7 +59,7 @@
         element("td", "", `${hostLabel(job.host)} · ${job.gpus.join(", ")}`),
         element("td", "numeric", job.utilization == null ? "—" : `${format(job.utilization)}%`),
         element("td", "numeric", memoryText(job)),
-        element("td", "", job.startedAt ? durationSince(job.startedAt) : "—"),
+        runtimeCell(job),
         stateCell,
       );
       return line;

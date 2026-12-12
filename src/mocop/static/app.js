@@ -40,11 +40,6 @@ const {
 } = preferenceStore.VALUES;
 const PAGES = Object.freeze(["overview", "find", "jobs", "alerts", "usage"]);
 const SETTINGS_TABS = Object.freeze(["appearance", "display", "nodes", "collector", "service", "verify"]);
-function safeBackgroundVisibility(value) {
-  return Number.isInteger(value) && value >= 15 && value <= 70
-    ? value : DEFAULT_PREFERENCES.backgroundVisibility;
-}
-
 const preferences = preferenceStore.load();
 const systemLightScheme = window.matchMedia("(prefers-color-scheme: light)");
 // "auto" resolves to carbon or paper and follows the operating system live.
@@ -75,10 +70,16 @@ systemLightScheme.addEventListener("change", () => {
 // turning it into an ambient cookie or persistent cross-session credential.
 const dashboardAuthentication = globalThis.MocopDashboardAuth.create(window);
 // Shadowing the script-scope fetch keeps the viewer marker and explicit
-// capability uniform for all call sites.
+// capability uniform for all call sites. A request without its own signal is
+// aborted after REQUEST_TIMEOUT_MS: fetchSnapshot shares one in-flight request
+// with every caller, so a request stuck on a half-open connection would
+// otherwise stall recovery until the operating system's TCP timeout. Writes
+// that wait on long server work (self-update) pass their own signal.
+const REQUEST_TIMEOUT_MS = 20_000;
 const nativeFetch = window.fetch.bind(window);
 const fetch = (url, options = {}) => nativeFetch(url, {
   cache: "no-store",
+  signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   ...options,
   headers: {
     "X-Monitor-Request": "dashboard",
@@ -127,8 +128,6 @@ const processInventory = globalThis.MocopProcessInventory.create({
 });
 const { listProcessRecords, panelCopy } = processInventory;
 const capacityMatch = globalThis.MocopCapacityMatch.create();
-// The localizer is a hoisted function declaration, so the leaf can take it
-// before its definition site.
 const attention = globalThis.MocopAttention.create({
   format,
   numeric,
@@ -171,10 +170,12 @@ const view = {
   jobsRenderKey: "",
   fleetUtilizationRenderKey: "",
   brief: null,
+  briefUrl: "",
   briefFetchedAt: 0,
   briefRequest: null,
   fleetUtilization: null,
   fleetUtilizationError: "",
+  fleetUtilizationUrl: "",
   fleetUtilizationFetchedAt: 0,
   fleetUtilizationRequest: null,
   selfCheckRequest: 0,
@@ -543,7 +544,7 @@ const usageView = globalThis.MocopUsageView.create({
 });
 const jobsView = globalThis.MocopJobsView.create({ create, format, memory, durationSince });
 const alertsView = globalThis.MocopAlertsView.create({ create, format, age });
-const inventoryForms = globalThis.MocopInventoryForms.create({ create });
+const inventoryForms = globalThis.MocopInventoryForms.create({ create, shortTime });
 
 // Binary presentation assets stay out of both synchronous preferences and the
 // service; the leaf owns storage, validation, and re-encoding.
@@ -728,8 +729,6 @@ function refreshRelativeTimes() {
   document.querySelectorAll("[data-age-at]").forEach((element) => {
     setText(element, age(element.dataset.ageAt, now));
   });
-  // Duration rows only exist inside the GPU detail dialog.
-  if (!elements.gpuDetailDialog.open) return;
   document.querySelectorAll("[data-duration-since]").forEach((element) => {
     setText(element, `${element.dataset.durationPrefix || ""}${
       durationSince(element.dataset.durationSince, now)}`);
@@ -1053,86 +1052,40 @@ function inventoryEmpty(message) {
 }
 
 function inventoryHostRow(host, action) {
-  const row = create("div", "inventory-host");
-  row.dataset.host = host;
-  const identity = create("span", "inventory-host-name");
-  identity.append(create("i", "status-dot online"), create("strong", "", host));
-  if (action === "remove" && host === view.inventory.localHost) {
-    identity.append(create("small", "", "本机"));
-  }
-  const group = view.inventory.hostGroups[host];
-  if (group) identity.append(create("small", "host-group-badge", group));
-  const maintenance = view.inventory.maintenanceWindows[host];
-  // The "维护至" badge stays reserved for live windows; planned recurring
-  // windows get their own badge so an off-period plan reads as schedule, not
-  // as an active silence.
-  const cadenceLabel = maintenance?.cadence === "daily" ? "每日" : "每周";
-  if (maintenance?.active) {
-    const badge = create("small", "maintenance-badge", `维护至 ${shortTime(maintenance.until)}`);
-    badge.title = maintenance.recurring
-      ? `${maintenance.reason}（${cadenceLabel}重复）` : maintenance.reason;
-    identity.append(badge);
-  }
-  if (maintenance?.recurring) {
-    const plan = create(
-      "small",
-      `maintenance-plan-badge${maintenance.active ? "" : " inactive"}`,
-      `${cadenceLabel}维护计划`,
-    );
-    plan.title = `下次窗口至 ${shortTime(maintenance.until)} · ${maintenance.reason}`;
-    identity.append(plan);
-  }
-  const actions = create("span", "inventory-host-actions");
-  const button = create("button", "inventory-host-action");
-  button.type = "button";
-  button.disabled = !view.inventory.writable
-    || view.inventoryPendingHost != null
-    || view.maintenancePendingHost != null
-    || view.groupPendingHost != null;
-  if (action === "add") {
-    button.setAttribute("aria-label", `添加节点 ${host}`);
-    button.textContent = view.inventoryPendingHost === host ? "添加中" : "添加";
-    button.addEventListener("click", () => changeInventory("add", host));
-    actions.append(button);
-  } else {
-    if (view.inventory.configuredHosts.includes(host)) {
-      const groupButton = create("button", "inventory-host-action group-action");
-      groupButton.type = "button";
-      groupButton.disabled = button.disabled;
-      groupButton.setAttribute("aria-expanded", String(view.groupEditingHost === host));
-      groupButton.textContent = group ? "调整分组" : "设置分组";
-      groupButton.addEventListener("click", () => {
+  const inventory = view.inventory;
+  const group = inventory.hostGroups[host];
+  const maintenance = inventory.maintenanceWindows[host];
+  const row = inventoryForms.hostRow({
+    host,
+    action,
+    local: host === inventory.localHost,
+    group,
+    maintenance,
+    configured: inventory.configuredHosts.includes(host),
+    locked: !inventory.writable || view.inventoryPendingHost != null
+      || view.maintenancePendingHost != null || view.groupPendingHost != null,
+    pending: view.inventoryPendingHost === host,
+    confirming: view.inventoryConfirmHost === host,
+    editing: view.groupEditingHost === host ? "group" : view.maintenanceEditingHost === host ? "maintenance" : null,
+    on: {
+      add: () => changeInventory("add", host),
+      remove: () => requestInventoryRemoval(host),
+      editGroup: () => {
         view.groupEditingHost = view.groupEditingHost === host ? null : host;
         if (view.groupEditingHost) {
           view.maintenanceEditingHost = null;
           view.maintenanceDraft = null;
         }
         renderInventory();
-      });
-      actions.append(groupButton);
-      const maintenanceButton = create("button", "inventory-host-action maintenance-action");
-      maintenanceButton.type = "button";
-      maintenanceButton.disabled = button.disabled;
-      maintenanceButton.setAttribute("aria-expanded", String(view.maintenanceEditingHost === host));
-      maintenanceButton.textContent = maintenance ? "调整维护" : "设为维护";
-      maintenanceButton.addEventListener("click", () => {
+      },
+      editMaintenance: () => {
         view.maintenanceEditingHost = view.maintenanceEditingHost === host ? null : host;
         view.maintenanceDraft = null;
         if (view.maintenanceEditingHost) view.groupEditingHost = null;
         renderInventory();
-      });
-      actions.append(maintenanceButton);
-    }
-    const confirming = view.inventoryConfirmHost === host;
-    button.classList.toggle("confirm", confirming);
-    button.setAttribute("aria-label", confirming ? `确认移除节点 ${host}` : `移除节点 ${host}`);
-    button.textContent = view.inventoryPendingHost === host
-      ? "移除中"
-      : confirming ? "再次点击确认" : "移除";
-    button.addEventListener("click", () => requestInventoryRemoval(host));
-    actions.append(button);
-  }
-  row.append(identity, actions);
+      },
+    },
+  });
   if (action === "remove" && view.maintenanceEditingHost === host) {
     row.append(inventoryForms.maintenanceForm({
       host,
@@ -1147,7 +1100,7 @@ function inventoryHostRow(host, action) {
     row.append(inventoryForms.groupForm({
       host,
       currentGroup: group,
-      knownGroups: [...new Set(Object.values(view.inventory.hostGroups))].sort((a, b) => a.localeCompare(b)),
+      knownGroups: [...new Set(Object.values(inventory.hostGroups))].sort((a, b) => a.localeCompare(b)),
       onSave: (name) => changeHostGroup(host, name),
       onClear: () => changeHostGroup(host, ""),
     }));
@@ -1408,16 +1361,11 @@ function allGpuRecords() {
 function serverMatchesFocus(server) {
   const threshold = limits().gpu_busy_pct;
   if (view.serverFilter === "issues") return Boolean(serverIssue(server));
-  if (view.serverFilter === "busy") {
-    return server.status === "online" && server.gpus.some(
-      (gpu) => numeric(gpu.utilization_gpu_pct) >= threshold,
-    );
-  }
-  if (view.serverFilter === "available") {
-    return server.status === "online" && server.gpus.some(
-      (gpu) => numeric(gpu.utilization_gpu_pct) < threshold,
-    );
-  }
+  const hasActivity = (activity) => server.status === "online" && server.gpus.some(
+    (gpu) => fleetState.activity(gpu, { online: true, busyPct: threshold }) === activity,
+  );
+  if (view.serverFilter === "busy") return hasActivity("compute");
+  if (view.serverFilter === "available") return hasActivity("free");
   if (view.serverFilter === "stale") return Boolean(server.stale);
   return true;
 }
@@ -1496,6 +1444,7 @@ function describeCondition(condition) {
 
 function renderAlertsPage() {
   if (view.page !== "alerts") return;
+  fetchBrief();
   const active = view.incidents?.active || [];
   const counts = alertsView.tabCounts(active);
   document.querySelectorAll("[data-alert-tab]").forEach((button) => {
@@ -1530,30 +1479,31 @@ function renderAlertsPage() {
   }
 }
 
-// One shared fetch for report-backed panels: in flight at most once and
-// refreshed at most every REPORT_REFRESH_MS while its page is shown.
+// One shared fetch for report-backed panels. A URL is requested at most once
+// at a time and at most every REPORT_REFRESH_MS; a different URL (a new
+// window) supersedes the request in flight, whose answer is then discarded.
 async function fetchReport(name, url, { onUnavailable } = {}) {
-  if (view[`${name}Request`] || Date.now() - view[`${name}FetchedAt`] < REPORT_REFRESH_MS) return;
-  view[`${name}Request`] = (async () => {
-    try {
-      const response = await fetch(url);
-      const body = await response.json();
-      if (response.status === 503 && body.code === "HISTORY_UNAVAILABLE" && onUnavailable) {
-        view[name] = null;
-        onUnavailable();
-      } else if (!response.ok) {
-        throw new Error(body.error || `HTTP ${response.status}`);
-      } else {
-        view[name] = body;
-      }
-    } catch (_error) {
-      view[name] = null;
-    } finally {
-      view[`${name}FetchedAt`] = Date.now();
-      view[`${name}Request`] = null;
-      render();
-    }
-  })();
+  const fresh = view[`${name}Url`] === url && Date.now() - view[`${name}FetchedAt`] < REPORT_REFRESH_MS;
+  if (fresh || view[`${name}Request`] === url) return;
+  view[`${name}Request`] = url;
+  let value = null;
+  let unavailable = false;
+  try {
+    const response = await fetch(url);
+    const body = await response.json();
+    if (response.status === 503 && body.code === "HISTORY_UNAVAILABLE" && onUnavailable) unavailable = true;
+    else if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+    else value = body;
+  } catch (_error) {
+    value = null;
+  }
+  if (view[`${name}Request`] !== url) return;
+  view[name] = value;
+  if (unavailable) onUnavailable();
+  view[`${name}Url`] = url;
+  view[`${name}FetchedAt`] = Date.now();
+  view[`${name}Request`] = null;
+  render();
 }
 
 function fetchBrief() {
@@ -1568,7 +1518,8 @@ function fetchFleetUtilization() {
 
 function renderFleetUtilization() {
   if (view.page !== "usage") return;
-  const key = `${view.fleetUtilizationFetchedAt}:${Boolean(view.fleetUtilizationRequest)}`;
+  fetchFleetUtilization();
+  const key = `${view.fleetUtilizationUrl}:${view.fleetUtilizationFetchedAt}:${view.fleetUtilizationRequest}`;
   if (key === view.fleetUtilizationRenderKey) return;
   view.fleetUtilizationRenderKey = key;
   if (!view.fleetUtilization) {
@@ -1917,12 +1868,12 @@ function renderCapacityMatcher() {
   }
   // Cards only carry these fields; an unchanged projection keeps its DOM and
   // the operator's focus, so the focus restoration below is the rare path.
-  const key = JSON.stringify(visible.map((candidate) => [
+  const key = JSON.stringify([view.capacityRequest.gpuCount, ...visible.map((candidate) => [
     candidate.host, displayHost(candidate.host), candidate.model, candidate.total, candidate.satisfies,
     candidate.deficit, candidate.minimumFreeMiB, candidate.averageUtilization,
     candidate.cpuUsage,
     candidate.available.map((gpu) => [gpu.index, gpu.memory_free_mib]),
-  ]));
+  ])]);
   if (key === view.capacityResultsKey) return;
   view.capacityResultsKey = key;
   const activeElement = document.activeElement;
@@ -2317,7 +2268,7 @@ function renderIncidents() {
       const active = hostConditions(event.host).find((condition) =>
         condition.conditionKey === event.conditionKey);
       if (active) openIncidentDetail(active);
-      else selectHost(event.host);
+      else openHost(event.host);
     });
     fragment.append(item);
   });
@@ -3522,7 +3473,7 @@ const historyLoader = globalThis.MocopKeyedLoader.create({
 });
 
 function syncHistory() {
-  if (!view.snapshot || view.selectedHost === "all") return;
+  if (!view.snapshot || view.page !== "overview" || view.selectedHost === "all") return;
   const server = view.snapshot.servers.find((item) => item.host === view.selectedHost);
   if (!server) return;
   historyLoader.request(`${server.host}:${server.lastSuccessAt || "pending"}`);
@@ -3598,6 +3549,14 @@ function renderDisks(system) {
   elements.diskList.hidden = false;
 }
 
+function percentOrDash(value) {
+  return value == null ? "—" : `${format(value)}%`;
+}
+
+function memoryOrDash(mib) {
+  return mib == null ? "—" : memory(mib);
+}
+
 function miniMetric(value, suffix, usage, className = "") {
   const wrapper = create("div", className);
   const label = create("div", "cell-value");
@@ -3609,6 +3568,15 @@ function miniMetric(value, suffix, usage, className = "") {
   wrapper.append(label, track);
   return wrapper;
 }
+
+// Table labels for fleet-state activities; the summary card, heatmap, idle
+// filter, and jobs page read the same classification.
+const GPU_ACTIVITY_STATES = Object.freeze({
+  compute: ["运行中", "busy"],
+  occupied: ["占用", "process"],
+  free: ["空闲", "idle"],
+  unknown: ["无读数", "unknown"],
+});
 
 function gpuState(gpu, server) {
   if (server.stale) return ["历史数据", "stale"];
@@ -3625,13 +3593,9 @@ function gpuState(gpu, server) {
   if (gpuConditions.some((condition) => condition.category === "gpu_idle_memory")) {
     return ["显存待释放", "hot"];
   }
-  const utilization = numeric(gpu.utilization_gpu_pct);
-  const temperature = numeric(gpu.temperature_c);
   const threshold = limits();
-  if (temperature >= threshold.gpu_temperature_warning_c) return ["高温", "hot"];
-  if (utilization >= threshold.gpu_busy_pct) return ["运行中", "busy"];
-  if (fleetState.holders(gpu).length) return ["占用", "process"];
-  return ["空闲", "idle"];
+  if (numeric(gpu.temperature_c) >= threshold.gpu_temperature_warning_c) return ["高温", "hot"];
+  return GPU_ACTIVITY_STATES[fleetState.activity(gpu, { online: true, busyPct: threshold.gpu_busy_pct })];
 }
 
 function gpuDetailMetric(label, value, title = "") {
@@ -3895,6 +3859,7 @@ function searchFleetForProcess(process) {
   view.query = query;
   elements.search.value = query;
   elements.gpuDetailDialog.close();
+  showPage("overview", { hash: false });
   if (view.selectedHost !== "all") selectHost("all");
   else render();
   elements.search.focus({ preventScroll: true });
@@ -4228,8 +4193,8 @@ function renderGpuDetail() {
     `Driver ${gpu.driver_version || "—"}`,
   ].join(" · ");
   elements.gpuDetailMetrics.replaceChildren(
-    gpuDetailMetric("GPU 负载", `${format(gpu.utilization_gpu_pct)}%`),
-    gpuDetailMetric("显存", `${memory(gpu.memory_used_mib)} / ${memory(gpu.memory_total_mib)}`),
+    gpuDetailMetric("GPU 负载", percentOrDash(gpu.utilization_gpu_pct)),
+    gpuDetailMetric("显存", `${memoryOrDash(gpu.memory_used_mib)} / ${memoryOrDash(gpu.memory_total_mib)}`),
     gpuDetailMetric("温度", gpu.temperature_c == null ? "—" : `${format(gpu.temperature_c)}°C`),
     gpuDetailMetric("功耗", gpu.power_draw_w == null ? "—" : `${format(gpu.power_draw_w)} W`),
     gpuDetailMetric("P-State", gpu.pstate || "—"),
@@ -4440,13 +4405,13 @@ function tableRow(record, grouped = false) {
   modelCell.append(model);
 
   const utilCell = document.createElement("td");
-  utilCell.append(miniMetric(`${format(gpu.utilization_gpu_pct)}%`, "GPU", gpu.utilization_gpu_pct));
+  utilCell.append(miniMetric(percentOrDash(gpu.utilization_gpu_pct), "GPU", gpu.utilization_gpu_pct));
 
   const memoryPct = ratio(gpu.memory_used_mib, gpu.memory_total_mib);
   const memoryCell = document.createElement("td");
   memoryCell.append(miniMetric(
-    memory(gpu.memory_used_mib),
-    memory(gpu.memory_total_mib),
+    memoryOrDash(gpu.memory_used_mib),
+    memoryOrDash(gpu.memory_total_mib),
     memoryPct,
     "memory-cell",
   ));
@@ -4613,12 +4578,7 @@ function gpuGroup(group) {
   );
   identity.append(create("i", "status-dot online"), name);
 
-  const gpuUsageValues = server.gpus
-    .map((gpu) => gpu.utilization_gpu_pct)
-    .filter((value) => value != null);
-  const gpuUsage = gpuUsageValues.length
-    ? gpuUsageValues.reduce((sum, value) => sum + numeric(value), 0) / gpuUsageValues.length
-    : 0;
+  const gpuUsage = serverGpuUsage(server);
   const gpuMemoryUsed = server.gpus.reduce((sum, gpu) => sum + numeric(gpu.memory_used_mib), 0);
   const gpuMemoryTotal = server.gpus.reduce((sum, gpu) => sum + numeric(gpu.memory_total_mib), 0);
   const resources = serverResources(server);
@@ -4632,7 +4592,7 @@ function gpuGroup(group) {
   const chevron = create("i", "group-chevron");
   summary.append(
     identity,
-    groupMetric("GPU 平均", `${format(gpuUsage, 1)}%`),
+    groupMetric("GPU 平均", Number.isFinite(gpuUsage) ? `${format(gpuUsage, 1)}%` : "—"),
     groupMetric("显存", `${format(ratio(gpuMemoryUsed, gpuMemoryTotal), 1)}%`),
     groupMetric("CPU", server.system?.cpu_usage_pct == null ? "采样中" : `${format(resources.cpu, 1)}%`),
     groupMetric("RAM", `${format(resources.memory, 1)}%`),
@@ -4795,6 +4755,20 @@ function selectedHostPanelKey() {
   ].join("\u0000");
 }
 
+function renderOverview() {
+  renderServers();
+  const panelKey = selectedHostPanelKey();
+  if (panelKey !== view.selectedPanelKey) {
+    view.selectedPanelKey = panelKey;
+    renderNodeNotice();
+    renderResources();
+  }
+  renderProgramSearch();
+  renderHeatmap();
+  renderTrends();
+  renderTable();
+}
+
 function render() {
   if (view.renderFrame != null) {
     cancelAnimationFrame(view.renderFrame);
@@ -4808,17 +4782,7 @@ function render() {
   renderAlertsPage();
   renderJobs();
   renderFleetUtilization();
-  renderServers();
-  const panelKey = selectedHostPanelKey();
-  if (panelKey !== view.selectedPanelKey) {
-    view.selectedPanelKey = panelKey;
-    renderNodeNotice();
-    renderResources();
-  }
-  renderProgramSearch();
-  renderHeatmap();
-  renderTrends();
-  renderTable();
+  if (view.page === "overview") renderOverview();
   renderGpuDetail();
   renderIncidentDetail();
   renderCapacityMatcher();
@@ -4915,6 +4879,7 @@ async function syncIncidents() {
     // this is the moment a snapshot-triggered evaluation was deferred to.
     settleCapacityWatch();
     renderIncidents();
+    renderAlertsPage();
     renderAttention();
     renderServers();
     renderTable();
@@ -5125,11 +5090,16 @@ function showSettingsTab(tab) {
 }
 
 // "Who am I" offers the owners the collector attributes, plus the saved one.
+// Every GPU process in the current snapshot.
+function snapshotProcesses() {
+  return (view.snapshot?.servers || []).flatMap((server) => server.gpus.flatMap((gpu) => gpu.processes || []));
+}
+
 function syncOwnerChoices() {
   const owners = new Set(preferences.me ? [preferences.me] : []);
-  view.snapshot?.servers.forEach((server) => server.gpus.forEach((gpu) => (gpu.processes || []).forEach((process) => {
+  snapshotProcesses().forEach((process) => {
     if (process.workload?.owner) owners.add(process.workload.owner);
-  })));
+  });
   const options = [create("option", "", "未设置")];
   options[0].value = "";
   [...owners].sort().forEach((owner) => {
@@ -5226,10 +5196,10 @@ function paletteEntries() {
   const servers = view.snapshot?.servers || [];
   const owners = new Set();
   const programs = new Set();
-  servers.forEach((server) => server.gpus.forEach((gpu) => (gpu.processes || []).forEach((process) => {
+  snapshotProcesses().forEach((process) => {
     if (process.workload?.owner) owners.add(process.workload.owner);
     programs.add(gpuTasks.processName(process));
-  })));
+  });
   return commandPalette.entries({
     pages: [
       ["overview", "总览"], ["find", "找卡"], ["jobs", "任务"], ["alerts", "告警", "incident alert"],
@@ -5298,15 +5268,20 @@ elements.capacityToggle.addEventListener("click", () => showPage("find"));
 elements.ownersToggle.addEventListener("click", () => showPage("usage"));
 window.addEventListener("hashchange", () => {
   const hash = decodeURIComponent(window.location.hash.slice(1));
-  if (hash.startsWith("/")) showPage(hash.slice(1), { hash: false });
-  else if (/^[A-Za-z0-9._-]+$/.test(hash)) openHost(hash);
+  if (hash === "" || hash === "/overview") {
+    showPage("overview", { hash: false });
+    if (view.selectedHost !== "all") selectHost("all");
+  } else if (hash.startsWith("/")) {
+    showPage(hash.slice(1), { hash: false });
+  } else if (/^[A-Za-z0-9._-]+$/.test(hash)) {
+    openHost(hash);
+  }
 });
 
 // The window governs every usage panel, so they always cover the same hours.
 elements.ownersUsageHours.addEventListener("change", () => {
   const hours = Number.parseInt(elements.ownersUsageHours.value, 10);
   view.ownersUsageHours = Number.isFinite(hours) && hours >= 1 ? hours : 24;
-  view.fleetUtilizationFetchedAt = 0;
   if (view.page === "usage") {
     fetchOwnersUsage();
     fetchFleetUtilization();
@@ -5541,7 +5516,7 @@ elements.settingsMe.addEventListener("change", () => {
 });
 
 elements.backgroundVisibility.addEventListener("input", () => {
-  preferences.backgroundVisibility = safeBackgroundVisibility(
+  preferences.backgroundVisibility = preferenceStore.backgroundVisibility(
     Number(elements.backgroundVisibility.value),
   );
   syncPreferenceControls();
