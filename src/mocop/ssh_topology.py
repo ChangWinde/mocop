@@ -9,7 +9,7 @@ import subprocess
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, TypeGuard
 
 from . import probe
 from .config import (
@@ -33,7 +33,7 @@ _SSH_ROUTE_KEYS = frozenset({"proxycommand", "proxyjump"})
 _NONE_OPTIONS = frozenset({"", "none"})
 
 
-def ssh_option_set(value: str | None) -> bool:
+def ssh_option_set(value: str | None) -> TypeGuard[str]:
     """Whether an ``ssh -G`` value configures anything: OpenSSH reports an
     unset ProxyJump, ProxyCommand, or ControlPath as absent or ``none``."""
     return (value or "").strip().lower() not in _NONE_OPTIONS

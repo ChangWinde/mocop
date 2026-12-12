@@ -163,261 +163,166 @@ class _ParsedResource:
     processes_sampled: bool
 
 
-def _parse_resource_payload(payload: str) -> _ParsedResource:
-    # Split on the ASCII newline only: the protocol is line-delimited, and
-    # Unicode line boundaries (U+0085/U+2028/U+2029) embedded in a GPU or
-    # process name must stay inside their field instead of forging a record
-    # separator or a premature section marker.
-    lines = payload.split("\n")
-    # ssh starts "sh -s" through the login shell, whose startup files
-    # (~/.bashrc, ~/.zshenv) may print first; skip a bounded preamble.
-    start = next(
-        (
-            index
-            for index, line in enumerate(lines[: _MAX_PREAMBLE_LINES + 1])
-            if line.strip().startswith(_PROTOCOL_PREFIX)
-        ),
-        None,
-    )
-    if start is None or lines[start].strip() not in _SUPPORTED_PROTOCOL_VERSIONS:
-        raise ValueError("resource payload has an unknown protocol version")
-    lines = lines[start:]
+# Every section the fixed script frames with NAME_BEGIN/NAME_END, and the
+# noun its framing errors use. Each appears exactly once, never nested.
+_SECTIONS = {
+    "GPUS": "GPU",
+    "DISKS": "disk",
+    "PROCESSES": "process",
+    "WORKLOADS": "workload",
+    "GPU_HEALTH": "GPU health",
+}
 
-    values: dict[str, list[str]] = {}
+
+def _split_sections(lines: list[str]) -> tuple[dict[str, list[str]], list[str]]:
+    """Return each framed section's lines and the unframed key/value lines."""
+    sections: dict[str, list[str]] = {name: [] for name in _SECTIONS}
+    top_level: list[str] = []
+    seen: set[str] = set()
+    current: str | None = None
+    for line in lines:
+        name, _, edge = line.rpartition("_")
+        if name in _SECTIONS and edge in ("BEGIN", "END"):
+            opening = edge == "BEGIN"
+            if line in seen or (current is not None if opening else current != name):
+                raise ValueError(
+                    f"resource payload has an invalid {_SECTIONS[name]} section"
+                )
+            seen.add(line)
+            current = name if opening else None
+        elif current is not None:
+            sections[current].append(line)
+        else:
+            top_level.append(line)
+    if current is not None or len(seen) != 2 * len(_SECTIONS):
+        raise ValueError("resource payload has incomplete metric sections")
+    return sections, top_level
+
+
+def _parse_gpu_section(lines: list[str]) -> tuple[list[str], str | None]:
+    """Split GPU CSV rows from the script's GPU status markers.
+
+    tests/test_dashboard_text.py collects the failure messages assigned to
+    ``gpu_message``; keep that name.
+    """
+    rows: list[str] = []
+    gpu_message: str | None = None
+    for line in lines:
+        if line == "GPU_UNAVAILABLE":
+            gpu_message = "nvidia-smi is unavailable"
+        elif line.startswith("GPU_ERROR\t"):
+            gpu_message = "nvidia-smi query failed"
+        elif line.startswith("GPU_HUNG\t"):
+            gpu_message = "nvidia-smi is stuck in the NVIDIA driver"
+        elif line.strip():
+            rows.append(line)
+    if gpu_message is not None and rows:
+        raise ValueError("resource payload has conflicting GPU status")
+    return rows, gpu_message
+
+
+def _parse_process_section(lines: list[str]) -> tuple[list[str], bool, bool]:
+    """Return the process rows, whether the query ran, and whether it worked.
+
+    A skip or error marker stands alone: rows beside it are a conflict.
+    """
+    rows: list[str] = []
+    marker: str | None = None
+    for line in lines:
+        is_marker = line == "PROCESS_SKIPPED" or line.startswith("PROCESS_ERROR\t")
+        if not is_marker and not line.strip():
+            continue
+        if marker is not None or (is_marker and rows):
+            raise ValueError("resource payload has conflicting process telemetry")
+        if is_marker:
+            marker = line
+        else:
+            rows.append(line)
+    return (
+        rows,
+        marker != "PROCESS_SKIPPED",
+        marker is None or marker == "PROCESS_SKIPPED",
+    )
+
+
+def _parse_health_section(lines: list[str]) -> bool:
+    """Whether the combined GPU-and-health query ran.
+
+    The fixed script writes only the error marker here, when it did not.
+    """
+    available = True
+    for line in lines:
+        if line.startswith("GPU_HEALTH_ERROR\t"):
+            available = False
+        elif line.strip():
+            raise ValueError("resource payload has unexpected GPU health records")
+    return available
+
+
+def _parse_disk_section(lines: list[str]) -> tuple[list[DiskMetrics], int]:
+    """Return the disk rows and the DISKS_HUNG count (0 when df ran)."""
     disks: list[DiskMetrics] = []
     disks_hung = 0
-    psi_rows: list[list[str]] = []
-    gpu_lines: list[str] = []
-    process_lines: list[str] = []
-    workload_lines: list[str] = []
-    gpu_message: str | None = None
-    processes_available = True
-    processes_sampled = True
-    process_status_marker: str | None = None
-    health_available = True
-    in_gpus = False
-    in_disks = False
-    in_processes = False
-    in_health = False
-    in_workloads = False
-    section_markers: set[str] = set()
-
-    for line in lines[1:]:
-        if line == "GPUS_BEGIN":
-            if (
-                in_gpus
-                or in_disks
-                or in_processes
-                or in_health
-                or in_workloads
-                or line in section_markers
-            ):
-                raise ValueError("resource payload has an invalid GPU section")
-            section_markers.add(line)
-            in_gpus = True
-            continue
-        if line == "GPUS_END":
-            if not in_gpus or line in section_markers:
-                raise ValueError("resource payload has an invalid GPU section")
-            section_markers.add(line)
-            in_gpus = False
-            continue
-        if line == "DISKS_BEGIN":
-            if (
-                in_gpus
-                or in_disks
-                or in_processes
-                or in_health
-                or in_workloads
-                or line in section_markers
-            ):
-                raise ValueError("resource payload has an invalid disk section")
-            section_markers.add(line)
-            in_disks = True
-            continue
-        if line == "DISKS_END":
-            if not in_disks or line in section_markers:
-                raise ValueError("resource payload has an invalid disk section")
-            section_markers.add(line)
-            in_disks = False
-            continue
-        if line == "PROCESSES_BEGIN":
-            if (
-                in_gpus
-                or in_disks
-                or in_processes
-                or in_health
-                or in_workloads
-                or line in section_markers
-            ):
-                raise ValueError("resource payload has an invalid process section")
-            section_markers.add(line)
-            in_processes = True
-            continue
-        if line == "PROCESSES_END":
-            if not in_processes or line in section_markers:
-                raise ValueError("resource payload has an invalid process section")
-            section_markers.add(line)
-            in_processes = False
-            continue
-        if line == "WORKLOADS_BEGIN":
-            if (
-                in_gpus
-                or in_disks
-                or in_processes
-                or in_health
-                or in_workloads
-                or line in section_markers
-            ):
-                raise ValueError("resource payload has an invalid workload section")
-            section_markers.add(line)
-            in_workloads = True
-            continue
-        if line == "WORKLOADS_END":
-            if not in_workloads or line in section_markers:
-                raise ValueError("resource payload has an invalid workload section")
-            section_markers.add(line)
-            in_workloads = False
-            continue
-        if line == "GPU_HEALTH_BEGIN":
-            if (
-                in_gpus
-                or in_disks
-                or in_processes
-                or in_health
-                or in_workloads
-                or line in section_markers
-            ):
-                raise ValueError("resource payload has an invalid GPU health section")
-            section_markers.add(line)
-            in_health = True
-            continue
-        if line == "GPU_HEALTH_END":
-            if not in_health or line in section_markers:
-                raise ValueError("resource payload has an invalid GPU health section")
-            section_markers.add(line)
-            in_health = False
-            continue
-        if in_gpus:
-            if line == "GPU_UNAVAILABLE":
-                gpu_message = "nvidia-smi is unavailable"
-            elif line.startswith("GPU_ERROR\t"):
-                gpu_message = "nvidia-smi query failed"
-            elif line.startswith("GPU_HUNG\t"):
-                gpu_message = "nvidia-smi is stuck in the NVIDIA driver"
-            elif line.strip():
-                gpu_lines.append(line)
-            continue
-        if in_processes:
-            if line == "PROCESS_SKIPPED":
-                if process_status_marker is not None or process_lines:
-                    raise ValueError(
-                        "resource payload has conflicting process telemetry"
-                    )
-                process_status_marker = "skipped"
-                processes_sampled = False
-            elif line.startswith("PROCESS_ERROR\t"):
-                if process_status_marker is not None or process_lines:
-                    raise ValueError(
-                        "resource payload has conflicting process telemetry"
-                    )
-                process_status_marker = "error"
-                processes_available = False
-            elif line.strip():
-                if process_status_marker is not None:
-                    raise ValueError(
-                        "resource payload has conflicting process telemetry"
-                    )
-                process_lines.append(line)
-            continue
-        if in_health:
-            # The fixed script writes only this marker here, when the combined
-            # GPU and health query was not the one that ran.
-            if line.startswith("GPU_HEALTH_ERROR\t"):
-                health_available = False
-            elif line.strip():
-                raise ValueError("resource payload has unexpected GPU health records")
-            continue
-        if in_workloads:
-            if line.strip():
-                workload_lines.append(line)
-            continue
-
+    for line in lines:
         parts = line.split("\t")
-        if not parts:
-            continue
-        if in_disks and parts[0] == "DISK" and len(parts) == 8:
-            if len(disks) >= _MAX_DISKS_PER_HOST:
-                raise ValueError("resource payload has too many disk records")
-            if parts[7] in _CONTAINER_FILE_BIND_MOUNTS:
-                # Container runtimes bind-mount these single files from the
-                # host, so df reports the host's filesystem under a file path.
-                # That capacity is not this target's and would double-count.
-                continue
-            try:
-                total = _required_number(parts[3], "disk total") / 1024
-                used = _required_number(parts[4], "disk used") / 1024
-                available = _required_number(parts[5], "disk available") / 1024
-                used_pct = _required_number(parts[6], "disk usage")
-            except ValueError:
-                # One exotic mount (a FUSE backend reporting "-", for example)
-                # degrades to a missing disk row; it must not reject the whole
-                # system sample the way a missing core section does.
-                continue
-            disks.append(
-                DiskMetrics(
-                    device=parts[1][:255],
-                    filesystem_type=parts[2][:64],
-                    mountpoint=parts[7][:512],
-                    total_mib=round(total, 1),
-                    used_mib=round(used, 1),
-                    available_mib=round(available, 1),
-                    used_pct=min(100, used_pct),
-                )
-            )
-        elif in_disks and parts[0] == "DISKS_HUNG":
+        if parts[0] == "DISKS_HUNG":
             # The script skipped df because one is stuck on a hung mount.
             if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) < 1:
                 raise ValueError("resource payload has an invalid DISKS_HUNG record")
             disks_hung = int(parts[1])
-        elif in_disks:
-            # Rows the fixed script never emits (foreign columns, truncated
-            # fields) are dropped; section markers still bound the payload.
             continue
-        elif parts[0] == "PSI":
+        # Rows the fixed script never emits (foreign columns, truncated
+        # fields) are dropped; section markers still bound the payload.
+        if parts[0] != "DISK" or len(parts) != 8:
+            continue
+        if len(disks) >= _MAX_DISKS_PER_HOST:
+            raise ValueError("resource payload has too many disk records")
+        if parts[7] in _CONTAINER_FILE_BIND_MOUNTS:
+            # Container runtimes bind-mount these single files from the
+            # host, so df reports the host's filesystem under a file path.
+            # That capacity is not this target's and would double-count.
+            continue
+        try:
+            total = _required_number(parts[3], "disk total") / 1024
+            used = _required_number(parts[4], "disk used") / 1024
+            available = _required_number(parts[5], "disk available") / 1024
+            used_pct = _required_number(parts[6], "disk usage")
+        except ValueError:
+            # One exotic mount (a FUSE backend reporting "-", for example)
+            # degrades to a missing disk row; it must not reject the whole
+            # system sample the way a missing core section does.
+            continue
+        disks.append(
+            DiskMetrics(
+                device=parts[1][:255],
+                filesystem_type=parts[2][:64],
+                mountpoint=parts[7][:512],
+                total_mib=round(total, 1),
+                used_mib=round(used, 1),
+                available_mib=round(available, 1),
+                used_pct=min(100, used_pct),
+            )
+        )
+    if disks_hung and disks:
+        raise ValueError("resource payload has disk records beside DISKS_HUNG")
+    return disks, disks_hung
+
+
+def _parse_system(
+    lines: list[str], disks: list[DiskMetrics], disks_hung: int
+) -> _RawSystemSample:
+    """The core key/value records outside every section, all required."""
+    values: dict[str, list[str]] = {}
+    psi_rows: list[list[str]] = []
+    for line in lines:
+        parts = line.split("\t")
+        if parts[0] == "PSI":
             # PSI repeats per resource, so it cannot ride the last-wins
-            # key/value map; rows are validated together after the scan.
-            if len(parts) != 6:
-                continue
-            psi_rows.append(parts)
+            # key/value map; rows are validated together below.
+            if len(parts) == 6:
+                psi_rows.append(parts)
         elif len(parts) >= 2:
             values[parts[0]] = parts[1:]
-
-    expected_markers = {
-        "DISKS_BEGIN",
-        "DISKS_END",
-        "GPUS_BEGIN",
-        "GPUS_END",
-        "PROCESSES_BEGIN",
-        "PROCESSES_END",
-        "WORKLOADS_BEGIN",
-        "WORKLOADS_END",
-        "GPU_HEALTH_BEGIN",
-        "GPU_HEALTH_END",
-    }
-    if (
-        section_markers != expected_markers
-        or in_disks
-        or in_gpus
-        or in_processes
-        or in_health
-        or in_workloads
-    ):
-        raise ValueError("resource payload has incomplete metric sections")
-    if gpu_message is not None and gpu_lines:
-        raise ValueError("resource payload has conflicting GPU status")
-    if not processes_sampled and workload_lines:
-        raise ValueError("resource payload has workload data without a process sample")
 
     required = {"HOST", "CPU", "CORES", "MEM", "LOAD", "UPTIME", "NET", "IO"}
     missing = sorted(required - values.keys())
@@ -440,7 +345,7 @@ def _parse_resource_payload(payload: str) -> _ParsedResource:
         # Pressure telemetry is auxiliary: an out-of-range or duplicated PSI
         # row degrades the pressure view instead of failing the whole host.
         pressure = None
-    raw = _RawSystemSample(
+    return _RawSystemSample(
         hostname=values["HOST"][0].strip()[:255] or "unknown",
         cpu_total_ticks=_required_number(values["CPU"][0], "CPU total ticks", 1),
         cpu_idle_ticks=_required_number(values["CPU"][1], "CPU idle ticks"),
@@ -461,8 +366,38 @@ def _parse_resource_payload(payload: str) -> _ParsedResource:
         pressure=pressure,
         disks_hung=disks_hung,
     )
-    if disks_hung and disks:
-        raise ValueError("resource payload has disk records beside DISKS_HUNG")
+
+
+def _parse_resource_payload(payload: str) -> _ParsedResource:
+    # Split on the ASCII newline only: the protocol is line-delimited, and
+    # Unicode line boundaries (U+0085/U+2028/U+2029) embedded in a GPU or
+    # process name must stay inside their field instead of forging a record
+    # separator or a premature section marker.
+    lines = payload.split("\n")
+    # ssh starts "sh -s" through the login shell, whose startup files
+    # (~/.bashrc, ~/.zshenv) may print first; skip a bounded preamble.
+    start = next(
+        (
+            index
+            for index, line in enumerate(lines[: _MAX_PREAMBLE_LINES + 1])
+            if line.strip().startswith(_PROTOCOL_PREFIX)
+        ),
+        None,
+    )
+    if start is None or lines[start].strip() not in _SUPPORTED_PROTOCOL_VERSIONS:
+        raise ValueError("resource payload has an unknown protocol version")
+
+    sections, top_level = _split_sections(lines[start + 1 :])
+    gpu_lines, gpu_message = _parse_gpu_section(sections["GPUS"])
+    process_lines, processes_sampled, processes_available = _parse_process_section(
+        sections["PROCESSES"]
+    )
+    health_available = _parse_health_section(sections["GPU_HEALTH"])
+    workload_lines = [line for line in sections["WORKLOADS"] if line.strip()]
+    if not processes_sampled and workload_lines:
+        raise ValueError("resource payload has workload data without a process sample")
+    raw = _parse_system(top_level, *_parse_disk_section(sections["DISKS"]))
+
     gpu_payload = "\n".join(gpu_lines)
     health: dict[str, GpuHealthMetrics] = {}
     try:

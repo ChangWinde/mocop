@@ -278,6 +278,8 @@ def _profile_host(
     if failure is not None:
         profile["failure"] = failure
         return profile
+    # _run_remote returns a completed process whenever it reports no failure.
+    assert completed is not None
     stages = _parse_profile_marker(completed.stdout)
     if stages is None:
         profile["failure"] = "remote profiling output was not recognized"

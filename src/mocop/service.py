@@ -1156,7 +1156,7 @@ class StateStore:
                 previous = self._active_gpu_processes.pop(key, None)
                 if not previous:
                     continue
-                gpu_transitions = [
+                gpu_transitions: list[GpuProcessTransition] = [
                     process_transition(
                         result.observed_at,
                         gpu_id,
@@ -1226,7 +1226,7 @@ class StateStore:
             if not replaced_instances and current.keys() == previous.keys():
                 self._active_gpu_processes[key] = current
                 continue
-            gpu_transitions: list[GpuProcessTransition] = []
+            gpu_transitions = []
             for process_key in sorted(current.keys() - previous.keys()):
                 gpu_transitions.append(
                     process_transition(
