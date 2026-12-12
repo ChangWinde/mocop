@@ -12,7 +12,7 @@ const create = (tag, className, text) => {
   element.setCustomValidity = (message) => { element.customValidity = message; };
   return element;
 };
-const forms = globalThis.MocopInventoryForms.create({ create });
+const forms = globalThis.MocopInventoryForms.create({ create, shortTime: (at) => `t(${at})` });
 const submit = (form) => {
   let prevented = false;
   form.listeners.get("submit")({ preventDefault() { prevented = true; } });
@@ -76,5 +76,35 @@ const resumed = forms.maintenanceForm({
 assert.equal(resumed.children[0].value, "未保存", "a draft survives a rebuild");
 assert.equal(resumed.children[1].value, "3600");
 assert.equal(resumed.children.length, 3, "no end button without an active window");
+
+// Host rows: badges first, then the actions the host's role allows.
+const calls = [];
+const on = Object.fromEntries(["add", "remove", "editGroup", "editMaintenance"].map((name) => [name, () => calls.push(name)]));
+const base = { host: "atlas-01", local: false, group: "", maintenance: null, configured: true, locked: false, pending: false, confirming: false, editing: null, on };
+const candidate = forms.hostRow({ ...base, action: "add" });
+assert.equal(candidate.dataset.host, "atlas-01");
+assert.deepEqual(candidate.findAll("inventory-host-action").map((button) => button.textContent), ["添加"]);
+candidate.find("inventory-host-action").click();
+assert.deepEqual(calls, ["add"]);
+const monitored = forms.hostRow({
+  ...base, action: "remove", local: true, group: "训练", editing: "group",
+  maintenance: { active: true, recurring: true, cadence: "daily", until: "U", reason: "换卡" },
+});
+const badges = monitored.find("inventory-host-name").children.slice(2).map((node) => node.textContent);
+assert.deepEqual(badges, ["本机", "训练", "维护至 t(U)", "每日维护计划"]);
+assert.equal(monitored.find("maintenance-badge").title, "换卡（每日重复）");
+const buttons = monitored.findAll("inventory-host-action");
+assert.deepEqual(buttons.map((button) => button.textContent), ["调整分组", "调整维护", "移除"]);
+assert.equal(buttons[0].getAttribute("aria-expanded"), "true");
+assert.equal(buttons[1].getAttribute("aria-expanded"), "false");
+buttons.forEach((button) => button.click());
+assert.deepEqual(calls, ["add", "editGroup", "editMaintenance", "remove"]);
+const plannedOnly = forms.hostRow({ ...base, action: "remove", maintenance: { active: false, recurring: true, until: "U", reason: "巡检" } });
+assert.equal(plannedOnly.find("maintenance-plan-badge").className, "maintenance-plan-badge inactive", "an off-period plan is not a live window");
+assert.equal(plannedOnly.find("maintenance-badge"), null);
+const discovered = forms.hostRow({ ...base, action: "remove", configured: false, confirming: true, locked: true });
+const removeOnly = discovered.findAll("inventory-host-action");
+assert.deepEqual(removeOnly.map((button) => [button.textContent, button.disabled, button.className]), [["再次点击确认", true, "inventory-host-action confirm"]],
+  "an auto-discovered host can only be removed, and a pending write locks it");
 
 console.log("inventory-forms tests passed");

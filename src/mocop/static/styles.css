@@ -332,8 +332,8 @@ html[data-style="glass"] .app-header { background: transparent; }
 .refresh-control.error .refresh-feedback { color: var(--red); }
 .update-pill { height: 30px; padding: 0 10px; border: 0; border-radius: var(--radius-md); color: var(--text-2); background: var(--chip); font-size: var(--text-sm); }
 .update-pill.available { color: var(--blue); background: var(--blue-soft); }
-.update-pill.error { color: var(--red); background: var(--red-soft); }
-.update-pill.applying, .update-pill.restarting { color: var(--amber); background: var(--amber-soft); }
+.update-pill.failed { color: var(--red); background: var(--red-soft); }
+.update-pill.busy { color: var(--amber); background: var(--amber-soft); }
 .connection { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: var(--radius-md); color: var(--text-2); background: var(--chip); font-size: var(--text-sm); white-space: nowrap; }
 .connection i { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-2); }
 .connection.live i { background: var(--green); }
@@ -671,7 +671,7 @@ body.hide-gpu-temperature .gpu-col-temperature, body.hide-gpu-power .gpu-col-pow
 .state-pill.idle { color: var(--green); } .state-pill.idle i { background: var(--green); }
 .state-pill.process, .state-pill.hot { color: var(--amber); } .state-pill.process i, .state-pill.hot i { background: var(--amber); }
 .state-pill.critical { color: var(--red); } .state-pill.critical i { background: var(--red); }
-.state-pill.stale { color: var(--muted); } .state-pill.stale i { background: var(--muted-2); }
+.state-pill.stale, .state-pill.unknown { color: var(--muted); } .state-pill.stale i, .state-pill.unknown i { background: var(--muted-2); }
 .gpu-detail-trigger { margin-left: 8px; height: 22px; padding: 0 7px; border: 0; border-radius: var(--radius-sm); color: var(--muted); background: var(--chip); font-size: var(--text-2xs); }
 .gpu-detail-trigger:hover { color: var(--text); background: var(--active); }
 
@@ -730,7 +730,6 @@ body.hide-gpu-temperature .gpu-col-temperature, body.hide-gpu-power .gpu-col-pow
 .capacity-candidate-actions { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
 .capacity-candidate > .inline-action { align-self: end; }
 .capacity-empty { grid-column: 1 / -1; min-height: 120px; display: grid; place-items: center; padding: 20px; border-radius: var(--radius-lg); color: var(--muted); background: var(--subtle); text-align: center; }
-.capacity-footnote { margin: 0; padding: 0 16px 16px; color: var(--muted-2); font-size: var(--text-xs); }
 .owners-usage-days { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 16px 10px; }
 .owners-footnote { grid-column: 1 / -1; padding: 9px 12px; border-radius: var(--radius-lg); color: var(--muted); background: var(--subtle); font-size: var(--text-xs); text-align: center; }
 .owners-usage-window { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--text-xs); }

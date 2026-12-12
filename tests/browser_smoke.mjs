@@ -1569,6 +1569,39 @@ try {
   assert.equal(pages.use.cells, 15);
   assert.equal(pages.use.historyHidden, true, "no history database, no 7-day panel");
 
+  // Routing and cache keys that once went stale: an empty hash returns to the
+  // fleet overview, the copied device list follows the requested GPU count,
+  // and a GPU without a utilization reading is not labeled free.
+  const navigation = await cdp.evaluate(`(async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+    window.location.hash = "#/jobs";
+    await settle();
+    window.location.hash = "";
+    await settle();
+    const emptyHash = { page: view.page, overviewHidden: document.querySelector("#page-overview").hidden };
+    selectHost("atlas-01");
+    window.location.hash = "#/overview";
+    await settle();
+    const overviewLink = { page: view.page, host: view.selectedHost };
+    const cuda = [];
+    window.location.hash = "#/find";
+    await settle();
+    for (const count of ["2", "1"]) {
+      document.querySelector("#capacity-gpu-count").value = count;
+      document.querySelector("#capacity-vram").value = "0";
+      document.querySelector("#capacity-form").requestSubmit();
+      cuda.push(document.querySelector("#capacity-results button[title^='CUDA_VISIBLE_DEVICES=']")?.title || "");
+    }
+    showPage("overview");
+    const unread = gpuState({ utilization_gpu_pct: null, temperature_c: null, processes: [], processes_available: true }, { host: "x", stale: false });
+    return { emptyHash, overviewLink, cuda, unread };
+  })()`, true);
+  assert.deepEqual(navigation.emptyHash, { page: "overview", overviewHidden: false });
+  assert.deepEqual(navigation.overviewLink, { page: "overview", host: "all" });
+  assert.equal(navigation.cuda[0].split("=")[1].split(",").length, 2);
+  assert.equal(navigation.cuda[1].split("=")[1].split(",").length, 1, "the copy button follows the requested count");
+  assert.deepEqual(navigation.unread, ["无读数", "unknown"]);
+
   // The self-check reconciles browser numbers with the server's aggregates
   // and /api/capacity; on a consistent fixture every row passes.
   const selfCheck = await cdp.evaluate(`(async () => {

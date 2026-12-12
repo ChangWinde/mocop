@@ -76,4 +76,9 @@ assert.equal(make(saved).save({ ...fresh, me: "alice", textSize: "large" }), tru
 assert.equal(make(saved).load().me, "alice");
 assert.equal(make(saved).load().textSize, "large");
 
+const store = make(new MemoryStorage());
+assert.equal(store.backgroundVisibility(52), 52);
+assert.equal(store.backgroundVisibility(14), 38, "out of range falls back to the default");
+assert.equal(store.backgroundVisibility(40.5), 38, "only whole percentages are stored");
+
 console.log("preferences tests passed");

@@ -24,6 +24,7 @@ assert.equal(cells[2].textContent, "[atlas-01] · 0, 1");
 assert.equal(cells[3].textContent, "80%");
 assert.equal(cells[4].textContent, "40 GiB");
 assert.equal(cells[5].textContent, "since 2026-11-22T00:00:00Z");
+assert.equal(cells[5].dataset.durationSince, "2026-11-22T00:00:00Z", "the dashboard clock keeps the runtime current");
 assert.equal(cells[6].find("job-state").dataset.state, "compute");
 assert.equal(cells[6].textContent, "运行中");
 row.click();
