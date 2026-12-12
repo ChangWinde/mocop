@@ -454,6 +454,18 @@ class BuildBriefTests(unittest.TestCase):
         self.assertIsNone(usage["busySharePct"])
         self.assertEqual(usage["totalGpuHours"], 40.0)
 
+    def test_memory_usage_covers_only_what_the_timeline_retained(self) -> None:
+        # The dashboard dates in-memory usage from earliestDataAt; the brief
+        # must not claim the whole window either.
+        memory = _usage(source=None)
+        memory["earliestDataAt"] = "2026-09-07T06:30:00Z"
+        usage = _brief(usage=memory, utilization=None)["usage"]
+        self.assertEqual(usage["coveredFromAt"], "2026-09-07T06:30:00Z")
+
+        memory["earliestDataAt"] = "2026-09-06T08:00:00Z"
+        usage = _brief(usage=memory, utilization=None)["usage"]
+        self.assertEqual(usage["coveredFromAt"], "2026-09-06T09:00:00Z")
+
     def test_readings_inside_the_recovery_margin_are_marked(self) -> None:
         incidents = _incidents()
         incidents["active"] = [

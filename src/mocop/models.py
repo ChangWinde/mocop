@@ -47,18 +47,22 @@ SERVER_MESSAGE_PREFIXES: tuple[str, ...] = (
 )
 
 
+def percentage(used: float, total: float) -> float:
+    """``used`` as a percentage of ``total`` to two decimals; 0 without a total."""
+    return round((used / total) * 100, 2) if total > 0 else 0.0
+
+
+def utc_iso(moment: datetime) -> str:
+    """The wire timestamp: whole seconds, UTC spelled ``Z``."""
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def utc_now() -> str:
-    return (
-        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    )
+    return utc_iso(datetime.now(timezone.utc))
 
 
 def utc_after(seconds: float) -> str:
-    return (
-        (datetime.now(timezone.utc) + timedelta(seconds=max(0.0, seconds)))
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
+    return utc_iso(datetime.now(timezone.utc) + timedelta(seconds=max(0.0, seconds)))
 
 
 def epoch_seconds(value: object) -> float | None:

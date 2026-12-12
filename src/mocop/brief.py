@@ -14,11 +14,11 @@ coming back, and whose reservation sits idle.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from .capacity import ANY_MODEL, CapacityRequest, match_capacity
-from .models import epoch_seconds, utc_now
+from .models import epoch_seconds, utc_iso, utc_now
 
 if TYPE_CHECKING:
     from .service import StateStore
@@ -88,7 +88,11 @@ def build_brief(
     is the history report, or the in-memory timeline without a history
     database; ``utilization`` is the history report or ``None`` without one.
     """
-    since_at = _shift(generated_at, -window_hours * 3600)
+    generated_epoch = epoch_seconds(generated_at)
+    assert generated_epoch is not None, generated_at
+    since_at = utc_iso(
+        datetime.fromtimestamp(generated_epoch - window_hours * 3600, tz=timezone.utc)
+    )
     stats = snapshot["stats"]
     servers = snapshot["servers"]
     return {
@@ -331,11 +335,13 @@ def _usage(
                 "idleHeavy": idle_heavy and gpu_hours >= IDLE_HEAVY_GPU_HOURS,
             }
         )
-    # The in-memory timeline carries no source or coverage marker: it is the
-    # fallback without a history database and covers what it has sampled.
+    # The in-memory timeline has no coverage marker; like the dashboard, date
+    # it from its earliest retained record when that is inside the window.
+    since = usage["sinceAt"]
     return {
         "source": usage.get("source", "memory"),
-        "coveredFromAt": usage.get("coveredFromAt", usage["sinceAt"]),
+        "coveredFromAt": usage.get("coveredFromAt")
+        or max(since, usage.get("earliestDataAt") or since),
         "busySharePct": busy_share,
         "totalGpuHours": round(float(usage["totalGpuSeconds"]) / 3600, 1),
         "owners": owners,
@@ -353,13 +359,6 @@ def _maintenance(servers: list[dict[str, Any]]) -> list[dict[str, object]]:
         for server in sorted(servers, key=lambda server: str(server["host"]))
         if server.get("maintenance")
     ]
-
-
-def _shift(timestamp: str, seconds: float) -> str:
-    base = epoch_seconds(timestamp)
-    assert base is not None, timestamp
-    moment = datetime.fromtimestamp(base, tz=timezone.utc) + timedelta(seconds=seconds)
-    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _age(brief_at: str, since: object) -> str:

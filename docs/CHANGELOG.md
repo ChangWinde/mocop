@@ -65,6 +65,23 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- A configuration edit made before the first successful host discovery no
+  longer wipes restored state. The scheduler treated "no discovery yet" as an
+  empty host list: every restored incident resolved (with a `resolved`
+  webhook) and restored history was dropped.
+- A configuration edit installs discovery's host groups and topology in the
+  same state change. Before, the configured groups were published first and
+  the inferred ones a moment later, so a sample in between could be judged
+  by the wrong group thresholds.
+- Incidents and storage totals use one rule for a shared volume: a shared
+  filesystem type (now including `sshfs`), or a `//server/share` or
+  `server:/path` device of any type. A full GPFS, BeeGFS, Lustre, or FUSE
+  volume now gets one `groupKey` and one attention entry across hosts.
+- `GET /api/brief` dates in-memory usage from the timeline's earliest
+  retained record, as the dashboard does, instead of claiming the whole
+  window.
+- `earliestDataAt` in usage is the oldest utilization sample, not the first
+  stored one; samples can be stored out of order after a clock step.
 - A process whose name starts with `"` no longer blanks its host's process
   view. `nvidia-smi` does not quote CSV fields, and the parser read the quote
   as CSV syntax: the host's process sample failed every cycle, or a quoted

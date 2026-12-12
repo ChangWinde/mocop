@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from .models import GpuProcess
+from .models import GpuProcess, utc_iso
 from .occupancy import ProcessKey, ProcessTransition
 from .persistence_api import TelemetryPersistence
 from .reports import usage_report, utilization_report
@@ -51,7 +51,7 @@ def _since_hour(now: datetime, window_hours: int) -> str:
     since = (now - timedelta(hours=window_hours)).replace(
         minute=0, second=0, microsecond=0
     )
-    return since.isoformat(timespec="seconds").replace("+00:00", "Z")
+    return utc_iso(since)
 
 
 def history_usage(

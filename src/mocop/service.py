@@ -23,10 +23,18 @@ from .correlation import create_incident_correlator
 from .diagnostics import diagnose_condition, sanitized_bundle
 from .fleet_stats import fleet_stats
 from .incident_rules import generation_ended
-from .incident_types import IncidentPolicy
+from .incident_types import IncidentEvent, IncidentPolicy
 from .incidents import IncidentTracker, ThresholdIncidentPolicy
 from .maintenance import MaintenanceWindowConfig
-from .models import GpuProcess, ProbeResult, ServerState, utc_after, utc_now
+from .models import (
+    GpuProcess,
+    ProbeResult,
+    ServerState,
+    percentage,
+    utc_after,
+    utc_iso,
+    utc_now,
+)
 from .notifications import DisabledNotificationSink, IncidentNotificationSink
 from .persistence_api import DisabledPersistence, TelemetryPersistence
 from .persistence_incident_state import persist_incidents
@@ -254,11 +262,8 @@ class StateStore:
                     and self._incidents.has_active_condition(
                         event.host, event.condition.key
                     )
-                    and event.host not in self._active_maintenance_locked()
-                    and not (
-                        self._condition_is_silenced_locked(
-                            event.host, event.condition.key
-                        )
+                    and not self._event_suppressed_locked(
+                        event, self._active_maintenance_locked()
                     )
                 )
 
@@ -275,8 +280,7 @@ class StateStore:
 
     def set_hosts(self, hosts: tuple[str, ...]) -> None:
         desired = set(hosts)
-        removed_at = self._utc_clock().isoformat(timespec="seconds")
-        removed_at = removed_at.replace("+00:00", "Z")
+        removed_at = utc_iso(self._utc_clock())
         with self._condition:
             changed = False
             initial_inventory = not self._inventory_initialized
@@ -485,8 +489,19 @@ class StateStore:
             self._incident_revision += 1
             self._publish_locked()
 
-    def reconfigure(self, config: MonitorConfig, hosts: tuple[str, ...] | None) -> None:
-        """Install one immutable config generation as an atomic state change."""
+    def reconfigure(
+        self,
+        config: MonitorConfig,
+        hosts: tuple[str, ...] | None,
+        host_groups: tuple[tuple[str, str], ...],
+        topology: ConnectionTopologyConfig | None,
+    ) -> None:
+        """Install one immutable config generation as an atomic state change.
+
+        ``host_groups`` and ``topology`` are the effective values (discovery's
+        when it ran, else the configured ones). ``hosts`` is ``None`` until a
+        discovery has succeeded, which keeps the current or restored hosts.
+        """
         with self._condition:
             self.set_poll_interval_seconds(config.poll_interval_seconds)
             self.update_expected_gpu_counts(config.expected_gpu_counts)
@@ -495,11 +510,21 @@ class StateStore:
             self.set_incident_overrides(
                 config.host_incident_overrides,
                 config.group_incident_overrides,
-                config.host_groups,
+                host_groups,
             )
-            self.set_host_groups(config.host_groups)
             self.set_host_display_names(config.host_display_names())
-            self.set_topology(config.topology)
+            self.install_discovery(hosts, host_groups, topology)
+
+    def install_discovery(
+        self,
+        hosts: tuple[str, ...] | None,
+        host_groups: tuple[tuple[str, str], ...],
+        topology: ConnectionTopologyConfig | None,
+    ) -> None:
+        """Install one discovery result's hosts, groups, and topology together."""
+        with self._condition:
+            self.set_host_groups(host_groups)
+            self.set_topology(topology)
             if hosts is not None:
                 self.set_hosts(hosts)
 
@@ -561,8 +586,9 @@ class StateStore:
                 != previous_incident_signature
                 and not incident_events
             ):
-                # Active values and last-observed timestamps are live data even
-                # when no open/resolve transition was emitted.
+                # A changed severity, value, threshold, detail, or resource is
+                # live data even without an open/resolve transition. A newer
+                # last-observed timestamp alone does not advance the revision.
                 self._incident_revision += 1
             next_retry_at = (
                 utc_after(retry_after_seconds)
@@ -587,36 +613,18 @@ class StateStore:
                 history_point = self._history_point(result)
                 self._history[result.host].append(history_point)
             if incident_events:
-                now = self._utc_clock()
-                active_windows = self._active_maintenance_locked(now)
-                notification_events = tuple(
-                    event
-                    for event in incident_events
-                    # A resolved transition always reaches the queue: the
-                    # delivery worker pairs it with the opened event it
-                    # already sent, and suppressing it here would leave the
-                    # receiver's alert hanging forever when a condition
-                    # recovers inside a maintenance window or silence.
-                    if event.state == "resolved"
-                    or (
-                        event.host not in active_windows
-                        and not self._condition_is_silenced_locked(
-                            event.host, event.condition.key
-                        )
-                    )
-                )
                 # The correlator consumes only actionable conditions, so this
                 # list carries the same maintenance/silence/acknowledge
                 # decoration as the incident views.
                 active = self._incidents.snapshot(1)["active"]
-                active_actions = self._active_incident_actions_locked(now)
-                for item in active:
-                    self._decorate_incident_locked(
-                        item,
-                        active_maintenance=active_windows,
-                        active_actions=active_actions,
-                        at=now,
-                    )
+                active_windows = self._decorate_incidents_locked(
+                    active, self._utc_clock()
+                )
+                notification_events = tuple(
+                    event
+                    for event in incident_events
+                    if not self._event_suppressed_locked(event, active_windows)
+                )
                 correlations = self._incident_correlator.correlate(
                     active,
                     frozenset(self._servers),
@@ -770,16 +778,8 @@ class StateStore:
             self._refresh_incident_action_expiry_locked()
             snapshot = self._incidents.snapshot(limit)
             servers = {host: state.to_dict() for host, state in self._servers.items()}
-            now = self._utc_clock()
-            active_maintenance = self._active_maintenance_locked(now)
-            active_actions = self._active_incident_actions_locked(now)
+            self._decorate_incidents_locked(snapshot["active"], self._utc_clock())
             for item in snapshot["active"]:
-                self._decorate_incident_locked(
-                    item,
-                    active_maintenance=active_maintenance,
-                    active_actions=active_actions,
-                    at=now,
-                )
                 item["diagnosis"] = diagnose_condition(
                     item, servers.get(str(item["host"]))
                 )
@@ -815,16 +815,7 @@ class StateStore:
             self._refresh_incident_action_expiry_locked()
             snapshot = self._snapshot_locked()
             incidents = self._incidents.snapshot(self._process_event_points)
-            now = self._utc_clock()
-            active_maintenance = self._active_maintenance_locked(now)
-            active_actions = self._active_incident_actions_locked(now)
-            for item in incidents["active"]:
-                self._decorate_incident_locked(
-                    item,
-                    active_maintenance=active_maintenance,
-                    active_actions=active_actions,
-                    at=now,
-                )
+            self._decorate_incidents_locked(incidents["active"], self._utc_clock())
             return sanitized_bundle(snapshot, incidents, host)
 
     def test_notifications(self) -> bool:
@@ -986,6 +977,21 @@ class StateStore:
         self._version += 1
         self._condition.notify_all()
 
+    def _event_suppressed_locked(
+        self, event: IncidentEvent, windows: dict[str, MaintenanceWindowConfig]
+    ) -> bool:
+        """Whether maintenance or a silence holds back this webhook event.
+
+        A resolved transition always passes: the delivery worker pairs it with
+        the opened event it already sent, and suppressing it would leave the
+        receiver's alert open forever when a condition recovers inside a
+        maintenance window or silence.
+        """
+        return event.state != "resolved" and (
+            event.host in windows
+            or self._condition_is_silenced_locked(event.host, event.condition.key)
+        )
+
     def _condition_is_silenced_locked(self, host: str, condition_key: str) -> bool:
         action = self._active_incident_actions_locked().get((host, condition_key))
         return (
@@ -1035,46 +1041,40 @@ class StateStore:
             elif key in self._startup_action_bindings and started_at is None:
                 self._startup_action_bindings.pop(key, None)
 
-    def _decorate_incident_locked(
-        self,
-        item: dict[str, object],
-        *,
-        active_maintenance: dict[str, MaintenanceWindowConfig] | None = None,
-        active_actions: dict[tuple[str, str], IncidentActionConfig] | None = None,
-        at: datetime | None = None,
-    ) -> None:
-        host = str(item["host"])
-        condition_key = str(item["conditionKey"])
-        maintenance = (
-            active_maintenance
-            if active_maintenance is not None
-            else self._active_maintenance_locked(at)
-        )
-        actions = (
-            active_actions
-            if active_actions is not None
-            else self._active_incident_actions_locked(at)
-        )
-        window = maintenance.get(host)
-        action = actions.get((host, condition_key))
-        if action is not None and not self._incident_action_matches_locked(
-            action, host, condition_key
-        ):
-            action = None
-        item["maintenanceSilenced"] = window is not None
-        item["silenced"] = window is not None or (
-            action is not None and action.action == "silenced"
-        )
-        item["acknowledged"] = action is not None and action.action == "acknowledged"
-        item["actionable"] = not (item["silenced"] or item["acknowledged"])
-        item["action"] = action.action if action is not None else None
-        item["actionUntil"] = action.to_dict()["until"] if action is not None else None
-        item["actionReason"] = action.reason if action is not None else None
-        if window is not None:
-            # Reuse the caller's clock sample so the serialized window bounds
-            # match the instance that made this incident silenced.
-            item["maintenanceUntil"] = window.to_dict(at or self._utc_clock())["until"]
-            item["maintenanceReason"] = window.reason
+    def _decorate_incidents_locked(
+        self, items: list[dict[str, object]], now: datetime
+    ) -> dict[str, MaintenanceWindowConfig]:
+        """Mark maintenance, silence, and acknowledgement on active conditions.
+
+        One clock sample rules the active-window set and the serialized window
+        bounds, so they cannot straddle a recurring instance boundary. Returns
+        the active maintenance windows.
+        """
+        windows = self._active_maintenance_locked(now)
+        actions = self._active_incident_actions_locked(now)
+        for item in items:
+            host = str(item["host"])
+            condition_key = str(item["conditionKey"])
+            window = windows.get(host)
+            action = actions.get((host, condition_key))
+            if action is not None and not self._incident_action_matches_locked(
+                action, host, condition_key
+            ):
+                action = None
+            silenced = action is not None and action.action == "silenced"
+            item["maintenanceSilenced"] = window is not None
+            item["silenced"] = window is not None or silenced
+            item["acknowledged"] = (
+                action is not None and action.action == "acknowledged"
+            )
+            item["actionable"] = not (item["silenced"] or item["acknowledged"])
+            item["action"] = action.action if action is not None else None
+            item["actionUntil"] = action.to_dict()["until"] if action else None
+            item["actionReason"] = action.reason if action is not None else None
+            if window is not None:
+                item["maintenanceUntil"] = window.to_dict(now)["until"]
+                item["maintenanceReason"] = window.reason
+        return windows
 
     def _track_gpu_telemetry_locked(
         self, result: ProbeResult
@@ -1437,9 +1437,6 @@ class StateStore:
         if system is None:
             raise ValueError("successful history points require system metrics")
 
-        def percentage(used: float, total: float) -> float:
-            return round((used / total) * 100, 2) if total > 0 else 0.0
-
         gpu_usage = [
             gpu.utilization_gpu_pct
             for gpu in result.gpus
@@ -1489,16 +1486,8 @@ class StateStore:
         # incident decoration, and serialized window bounds cannot straddle a
         # recurring instance boundary within a single snapshot.
         now = self._utc_clock()
-        active_maintenance = self._active_maintenance_locked(now)
-        active_actions = self._active_incident_actions_locked(now)
         active_conditions = self._incidents.snapshot(1)["active"]
-        for condition in active_conditions:
-            self._decorate_incident_locked(
-                condition,
-                active_maintenance=active_maintenance,
-                active_actions=active_actions,
-                at=now,
-            )
+        active_maintenance = self._decorate_incidents_locked(active_conditions, now)
         host_incidents: dict[str, list[dict[str, object]]] = {}
         for condition in active_conditions:
             host = str(condition["host"])

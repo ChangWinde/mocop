@@ -6,6 +6,7 @@ import sqlite3
 from datetime import timedelta, timezone
 from typing import TYPE_CHECKING
 
+from .models import utc_iso
 from .persistence_criteria import prepare_incident_write
 from .persistence_gpu import filter_gpu_points, gpu_cutoff
 from .persistence_records import (
@@ -48,7 +49,7 @@ def commit_batch(
                     )
                     cutoff = gpu_cutoff(
                         connection,
-                        now.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        utc_iso(now),
                     )
                 for item in writes:
                     if isinstance(item, _GpuTelemetryWrite) and cutoff is not None:

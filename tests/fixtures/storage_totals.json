@@ -1,7 +1,7 @@
 {
   "comment": "Shared contract for mocop/storage_totals.py and static/fleet-state.js storageTotals(). Local filesystems count once per host and device; a shared filesystem counts once per device across the fleet; offline hosts are skipped. Change this file and both implementations together.",
   "filesystems": {
-    "shared": ["nfs", "nfs4", "cifs", "smb3", "smbfs", "lustre", "gpfs", "ceph", "cephfs", "glusterfs", "beegfs", "9p", "afs", "ocfs2", "gfs2", "orangefs", "pvfs2", "fuse.juicefs", "fuse.aliyun-alinas-efc", "nfs3"],
+    "shared": ["nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "lustre", "gpfs", "ceph", "cephfs", "glusterfs", "beegfs", "9p", "afs", "ocfs2", "gfs2", "orangefs", "pvfs2", "fuse.juicefs", "fuse.aliyun-alinas-efc", "nfs3"],
     "local": ["ext4", "xfs", "btrfs", "zfs", "overlay", "virtiofs", "vfat", "f2fs"]
   },
   "cases": [
@@ -46,6 +46,20 @@
         ]}}
       ],
       "expected": {"local": {"usedMiB": 5, "totalMiB": 50}, "shared": {"volumes": 2, "usedMiB": 60, "totalMiB": 600}}
+    },
+    {
+      "name": "a remote device (server:/path or //server/share) counts once whatever its type",
+      "servers": [
+        {"status": "online", "system": {"disks": [
+          {"device": "srv:/export", "filesystem_type": "fuse", "total_mib": 900, "used_mib": 300},
+          {"device": "//nas/share", "filesystem_type": "smb2", "total_mib": 100, "used_mib": 10}
+        ]}},
+        {"status": "online", "system": {"disks": [
+          {"device": "srv:/export", "filesystem_type": "fuse", "total_mib": 900, "used_mib": 300},
+          {"device": "//nas/share", "filesystem_type": "smb2", "total_mib": 100, "used_mib": 10}
+        ]}}
+      ],
+      "expected": {"local": {"usedMiB": 0, "totalMiB": 0}, "shared": {"volumes": 2, "usedMiB": 310, "totalMiB": 1000}}
     }
   ]
 }
