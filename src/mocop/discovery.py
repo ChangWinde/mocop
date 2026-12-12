@@ -348,7 +348,12 @@ class OpenSshConfigHostSource:
                 candidate = ssh_directory / candidate
             matches: list[Path] = []
             for match in iglob(str(candidate)):
-                matches.append(Path(match).resolve())
+                resolved = Path(match).resolve()
+                # OpenSSH reads nothing from a matched directory and carries
+                # on; FIFOs and devices still fail the regular-file check.
+                if resolved.is_dir():
+                    continue
+                matches.append(resolved)
                 if len(matches) > _MAX_CONFIG_FILES:
                     raise ValueError("SSH config includes too many files")
             return sorted(matches)

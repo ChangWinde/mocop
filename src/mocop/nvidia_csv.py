@@ -1,7 +1,7 @@
 """Field parsing for the fixed collection protocol's NVIDIA sections.
 
 Numeric and text field validation shared with the payload parser, and the
-nvidia-smi GPU, compute-process, health, and combined CSV parsers. Every
+nvidia-smi GPU, compute-process, and combined GPU-and-health parsers. Every
 parser bounds its input and raises ``ValueError`` on anything malformed, so
 ``probe.py`` keeps only section framing, system metrics, and transport.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+from collections.abc import Iterator
 
 from .models import GpuHealthMetrics, GpuMetrics, GpuProcess
 from .remote_script import (
@@ -137,20 +138,42 @@ def parse_nvidia_smi_csv(payload: str) -> tuple[GpuMetrics, ...]:
     return tuple(gpus)
 
 
-def parse_nvidia_processes_csv(payload: str) -> dict[str, tuple[GpuProcess, ...]]:
-    rows = _csv_rows(payload)
-    processes: dict[str, list[GpuProcess]] = {}
-    count = 0
-    for row_number, row in enumerate(rows, start=1):
-        if not row or not any(cell.strip() for cell in row):
+def _process_records(payload: str) -> Iterator[str]:
+    """Yield one ``uuid, pid, name, memory`` record per process.
+
+    nvidia-smi neither quotes nor escapes process names: quotes and newlines
+    from a process's argv[0] reach the output verbatim, and only commas turn
+    into "?". A record therefore ends on the line that brings it to three
+    commas, and a name is never read as CSV syntax.
+    """
+    pending: list[str] = []
+    commas = 0
+    for line in payload.split("\n"):
+        if not pending and not line.strip():
             continue
-        if count >= _MAX_PROCESSES_PER_HOST:
+        pending.append(line)
+        commas += line.count(",")
+        if commas >= len(_PROCESS_QUERY_FIELDS) - 1:
+            yield "\n".join(pending)
+            pending, commas = [], 0
+    if pending:
+        yield "\n".join(pending)
+
+
+def parse_nvidia_processes_csv(payload: str) -> dict[str, tuple[GpuProcess, ...]]:
+    processes: dict[str, list[GpuProcess]] = {}
+    for row_number, record in enumerate(_process_records(payload), start=1):
+        if row_number > _MAX_PROCESSES_PER_HOST:
             raise ValueError("nvidia-smi returned too many GPU process records")
-        if len(row) != len(_PROCESS_QUERY_FIELDS):
+        # The UUID and PID lead and the memory trails; the name is the rest.
+        head = record.split(",", 2)
+        if len(head) != 3 or "," not in head[2]:
             raise ValueError(
-                f"nvidia-smi returned {len(row)} process columns on row {row_number}; "
-                f"expected {len(_PROCESS_QUERY_FIELDS)}"
+                f"nvidia-smi returned a process row without "
+                f"{len(_PROCESS_QUERY_FIELDS)} columns on row {row_number}"
             )
+        name, memory = head[2].rsplit(",", 1)
+        row = [head[0], head[1], name, memory]
         gpu_uuid = _bounded_text(row[0], "process GPU UUID", 128)
         pid = _number(row[1])
         if pid is None or not pid.is_integer() or not 1 <= pid <= 2_147_483_647:
@@ -171,7 +194,6 @@ def parse_nvidia_processes_csv(payload: str) -> dict[str, tuple[GpuProcess, ...]
             gpu_processes = []
             processes[gpu_uuid] = gpu_processes
         gpu_processes.append(process)
-        count += 1
     return {gpu_uuid: tuple(items) for gpu_uuid, items in processes.items()}
 
 
@@ -213,21 +235,6 @@ def _parse_nvidia_health_row(
         power_brake_slowdown=_optional_health_boolean(row[5]),
         mig_mode=mig_value,
     )
-
-
-def parse_nvidia_health_csv(payload: str) -> dict[str, GpuHealthMetrics]:
-    rows = _csv_rows(payload)
-    health: dict[str, GpuHealthMetrics] = {}
-    for row_number, row in enumerate(rows, start=1):
-        if not row or not any(cell.strip() for cell in row):
-            continue
-        if len(health) >= _MAX_GPUS_PER_HOST:
-            raise ValueError("nvidia-smi returned too many GPU health records")
-        gpu_uuid, metrics = _parse_nvidia_health_row(row, row_number)
-        if gpu_uuid in health:
-            raise ValueError("nvidia-smi returned duplicate GPU health records")
-        health[gpu_uuid] = metrics
-    return health
 
 
 def parse_nvidia_combined_csv(
