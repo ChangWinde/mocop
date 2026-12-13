@@ -27,6 +27,21 @@ jobs:
           python-version: "3.14"
       - name: Forge commit subjects
         run: python .github/scripts/check_commit_message.py --range HEAD
+      # A squash merge commits the only commit's subject, or else the title, and
+      # appends the pull request number. Check that line while it can change.
+      - name: Squash merge subject
+        if: github.event_name == 'pull_request'
+        env:
+          COMMITS: ${{ github.event.pull_request.commits }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          subject="$TITLE"
+          if [ "$COMMITS" = 1 ]; then
+            subject="$(git log -1 --format=%s "$HEAD_SHA")"
+          fi
+          python .github/scripts/check_commit_message.py --subject "$subject (#$NUMBER)"
 
   test:
     runs-on: ubuntu-latest

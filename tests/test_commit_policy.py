@@ -219,7 +219,13 @@ class CommitPolicyTests(unittest.TestCase):
         )
         exemptions = namespace["HISTORICAL_EXEMPTIONS"]
         assert isinstance(exemptions, dict)
-        self.assertEqual(set(exemptions), {"b76e6507748715d2f9e009423b88d290a20e85eb"})
+        self.assertEqual(
+            set(exemptions),
+            {
+                "b76e6507748715d2f9e009423b88d290a20e85eb",
+                "8f849bf11eb4e21113c5292637c60b6727a231ca",
+            },
+        )
         for sha, reason in exemptions.items():
             self.assertRegex(sha, r"^[0-9a-f]{40}$")
             self.assertGreater(len(reason), 20)
