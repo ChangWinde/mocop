@@ -44,3 +44,4 @@ for status and superseding rules.
 | [0034](0034-event-ids-unique-across-restarts.md) | Accepted | Transition ids do not repeat across restarts |
 | [0035](0035-dashboard-pages-and-token-styles.md) | Accepted | Dashboard pages by question and token-only visual styles |
 | [0036](0036-release-gpu-cutoff-after-clock-jump.md) | Accepted | Release a GPU cutoff that a clock jump left in the future |
+| [0037](0037-pace-and-compress-the-event-stream.md) | Accepted | At most one snapshot per second to each client, in one gzip stream |

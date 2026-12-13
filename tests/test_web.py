@@ -641,8 +641,9 @@ class WebTests(unittest.TestCase):
 
     def test_sse_emits_named_heartbeat_events(self) -> None:
         with (
-            patch("mocop.web._SSE_HEARTBEAT_SECONDS", 0.05),
-            patch("mocop.web._SSE_STOP_POLL_SECONDS", 0.02),
+            patch("mocop.web_events._HEARTBEAT_SECONDS", 0.05),
+            patch("mocop.web_events._STOP_POLL_SECONDS", 0.02),
+            patch("mocop.web_events._MIN_FRAME_INTERVAL_SECONDS", 0),
         ):
             server = self.standalone_server()
             sock = self.open_event_stream(server.server_port)

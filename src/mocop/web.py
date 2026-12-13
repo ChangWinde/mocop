@@ -68,13 +68,14 @@ from .static_assets import (
 )
 from .updates import UpdateStatusSource
 from .web_auth import authentication_error
+from .web_events import (
+    SNAPSHOT_PREFIX,
+    FrameEncoder,
+    accepts_gzip,
+    stream_snapshots,
+)
 from .web_json import decode_json_body
 
-_SSE_HEARTBEAT_SECONDS = 15.0
-# SSE loops wake at this cadence to notice the server shutdown event.
-_SSE_STOP_POLL_SECONDS = 1.0
-_SSE_SNAPSHOT_PREFIX = b"event: snapshot\ndata: "
-_SSE_HEARTBEAT_FRAME = b"event: heartbeat\ndata: {}\n\n"
 _CONNECTION_LIMIT_BODY = b'{"error":"too many connections","code":"CONNECTION_LIMIT"}'
 _SERVICE_UNAVAILABLE_RESPONSE = (
     b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -215,7 +216,7 @@ class MonitorHttpServer(ThreadingHTTPServer):
                 self._snapshot_cache_payload = payload
                 # The framed copy is cached too so each SSE client write
                 # reuses one bytes object instead of concatenating per send.
-                self._snapshot_cache_frame = _SSE_SNAPSHOT_PREFIX + payload + b"\n\n"
+                self._snapshot_cache_frame = SNAPSHOT_PREFIX + payload + b"\n\n"
                 self._snapshot_cache_key = key
             return self._snapshot_cache_payload, self._snapshot_cache_frame
 
@@ -1184,26 +1185,20 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self._common_headers("text/event-stream; charset=utf-8", cache="no-store")
             self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Vary", "Accept-Encoding")
+            encoder = FrameEncoder(gzip=accepts_gzip(self.headers["Accept-Encoding"]))
+            if encoder.gzip:
+                self.send_header("Content-Encoding", "gzip")
             self.end_headers()
 
-            version = -1
-            heartbeat_at = time.monotonic() + _SSE_HEARTBEAT_SECONDS
-            while not server.shutdown_event.is_set():
-                # A connected event stream is a live viewer: refreshing this
-                # every wake keeps the probes on the attended cadence.
-                server.state.record_dashboard_activity()
-                snapshot = server.state.wait_for_update(version, _SSE_STOP_POLL_SECONDS)
-                if snapshot is None:
-                    if time.monotonic() < heartbeat_at:
-                        continue
-                    # Named event (not a comment) so EventSource clients can
-                    # observe stream liveness and reconnect when it stalls.
-                    self.wfile.write(_SSE_HEARTBEAT_FRAME)
-                else:
-                    version = snapshot["version"]
-                    self.wfile.write(server.snapshot_frame(snapshot))
+            def send(frame: bytes) -> None:
+                self.wfile.write(encoder.encode(frame))
                 self.wfile.flush()
-                heartbeat_at = time.monotonic() + _SSE_HEARTBEAT_SECONDS
+
+            stream_snapshots(
+                server.state, server.shutdown_event, server.snapshot_frame, send
+            )
+            self.wfile.write(encoder.finish())
         except OSError:
             return
         finally:

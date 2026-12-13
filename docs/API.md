@@ -366,9 +366,9 @@ curl -s -X POST http://127.0.0.1:8787/api/settings/maintenance \
   -d '{"host":"gpu-node-01","durationSeconds":3600,"reason":"kernel upgrade"}'
 ```
 
-5. Server-Sent Events — one `snapshot` event per state revision plus a named
-   `heartbeat` event every 15 quiet seconds (a connected stream counts as a
-   viewer):
+5. Server-Sent Events — a `snapshot` event when the state changed, at most one
+   per second, plus a named `heartbeat` event every 15 quiet seconds (a
+   connected stream counts as a viewer):
 
 ```bash
 curl -N -H "Authorization: Bearer ${MOCOP_TOKEN}" \
@@ -609,8 +609,12 @@ connected stream **is** a viewer — see the warning above). `HEAD` is
 rejected with `405`.
 
 - On connect the current snapshot is sent immediately, then one
-  `event: snapshot` frame per state revision. `data:` is the exact
-  `GET /api/snapshot` object.
+  `event: snapshot` frame whenever the state changed, at most one per second.
+  Revisions within that second share a frame with the latest state, so
+  `version` can skip numbers. `data:` is the exact `GET /api/snapshot` object.
+- A request whose `Accept-Encoding` names `gzip` receives the stream as one gzip
+  stream, flushed after every frame. `curl --compressed` and browsers decode it
+  themselves; without the header the stream is plain text.
 - After 15 seconds without a revision the server sends
   `event: heartbeat` / `data: {}` — a **named event**, so streaming clients
   can observe liveness and reconnect on stall.

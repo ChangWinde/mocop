@@ -117,6 +117,7 @@ interfaces without a runtime plugin registry.
 | `api_manifest.py` | the machine-readable HTTP contract: routes, tiers, query and body schemas, body caps, error catalog; `/api/meta` publishes it and every GET query and POST body is validated through it |
 | `api_describe.py` | how the manifest is published through `GET /api/meta`: the meta document, field conventions, write requirements |
 | `web.py` | fixed HTTP routes, JSON/SSE delivery, bounded configuration controls |
+| `web_events.py` | the snapshot event stream: at most one frame per second, named heartbeats, viewer presence, and optional gzip |
 | `web_auth.py` | non-public request authentication: default Bearer validation or explicit direct access with trusted Host and Fetch Metadata checks |
 | `web_json.py` | strict UTF-8 JSON body decoding, rejecting duplicate keys and non-finite numbers before schema validation |
 | `client.py` | the local client behind `mocop api`: listener from the configuration, capability from the private file, public and authenticated GETs, and writer-tier POSTs presenting the listener's own origin |
@@ -222,7 +223,9 @@ probe-owned and discovery-owned child processes when supported.
 The state version increases on observable changes, which lets SSE clients reject older
 snapshots that arrive after a cadence update. Concurrent SSE readers share the same
 read-only snapshot projection for one state revision; general snapshot callers receive
-a deep copy, and the HTTP layer separately reuses the serialized bytes.
+a deep copy, and the HTTP layer separately reuses the serialized bytes. Each client
+receives at most one snapshot per second, in one gzip stream when it accepts that
+([ADR-0037](adr/0037-pace-and-compress-the-event-stream.md)).
 
 `StateStore` retains the current snapshot, bounded successful history per host and GPU,
 bounded GPU-process transitions, a bounded last-good process sample per host, and a bounded incident ring. History uses immutable
