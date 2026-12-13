@@ -19,6 +19,7 @@ from .persistence_space import is_size_error
 from .persistence_transitions import decode_process_rows, emission_order
 from .persistence_validation import PROCESS_ROW_FILTER
 from .reports import ReportInputs
+from .telemetry_points import optional_float
 
 # Hourly rollups of gpu_history, maintained by the writer in the same
 # transaction as the raw points and backfilled from the raw table at startup.
@@ -106,23 +107,17 @@ def ensure_rollups(connection: sqlite3.Connection, busy_pct: float) -> str | Non
 def rollup_row(
     host: str, point: dict[str, object], busy_pct: float
 ) -> tuple[object, ...]:
-    utilization = point.get("utilizationGpuPct")
-    memory_used = point.get("memoryUsedMiB")
-    has_utilization = isinstance(utilization, int | float) and not isinstance(
-        utilization, bool
-    )
-    has_memory = isinstance(memory_used, int | float) and not isinstance(
-        memory_used, bool
-    )
+    utilization = optional_float(point.get("utilizationGpuPct"))
+    memory_used = optional_float(point.get("memoryUsedMiB"))
     return (
         host,
         point.get("gpuId"),
         str(point["observedAt"])[:13] + ":00:00Z",
-        1 if has_utilization else 0,
-        1 if has_utilization and float(utilization) >= busy_pct else 0,  # type: ignore[arg-type]
-        float(utilization) if has_utilization else 0.0,  # type: ignore[arg-type]
-        1 if has_memory else 0,
-        float(memory_used) if has_memory else 0.0,  # type: ignore[arg-type]
+        int(utilization is not None),
+        int(utilization is not None and utilization >= busy_pct),
+        utilization or 0.0,
+        int(memory_used is not None),
+        memory_used or 0.0,
         point.get("memoryTotalMiB"),
     )
 

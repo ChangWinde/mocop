@@ -9,8 +9,9 @@ a monitored host cannot smuggle markup or unbounded text into the dashboard.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import get_args
 
-from .models import WorkloadMetadata, utc_iso
+from .models import WorkloadKind, WorkloadMetadata, utc_iso
 
 _MAX_WORKLOAD_RECORDS = 4_096
 _MAX_WORKLOAD_START_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z
@@ -18,7 +19,9 @@ _MAX_WORKLOAD_START_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z
 # resident memory by 16 TiB, far above real hosts but finite for arithmetic.
 _MAX_CPU_SECONDS = 10_000_000_000
 _MAX_RSS_MIB = 16_777_216
-_WORKLOAD_KINDS = frozenset({"process", "slurm", "kubernetes", "docker", "podman"})
+_WORKLOAD_KINDS: dict[str, WorkloadKind] = {
+    kind: kind for kind in get_args(WorkloadKind)
+}
 
 
 def _workload_start_iso(value: str) -> str | None:
@@ -67,8 +70,8 @@ def parse_workload_records(payload: str) -> dict[int, WorkloadMetadata]:
         pid = int(pid_text)
         if pid in workloads:
             raise ValueError("resource payload has duplicate workload PIDs")
-        kind = fields[2].strip()
-        if kind not in _WORKLOAD_KINDS:
+        kind = _WORKLOAD_KINDS.get(fields[2].strip())
+        if kind is None:
             raise ValueError("resource payload has an invalid workload kind")
 
         def optional_text(value: str, label: str) -> str | None:

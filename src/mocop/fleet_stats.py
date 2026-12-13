@@ -9,21 +9,19 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from .models import JsonObject
 from .storage_totals import storage_totals
 
 
 def fleet_stats(
-    servers: list[dict[str, object]],
-    active_conditions: list[dict[str, object]],
+    servers: list[JsonObject],
+    active_conditions: list[JsonObject],
     maintenance_hosts: Iterable[str],
     *,
     busy_pct: float,
-) -> dict[str, object]:
+) -> JsonObject:
     """Counts and capacity aggregates across online hosts and active incidents."""
     maintenance_hosts = frozenset(maintenance_hosts)
-    host_incidents: dict[str, list[dict[str, object]]] = {}
-    for condition in active_conditions:
-        host_incidents.setdefault(str(condition["host"]), []).append(condition)
     online = sum(server["status"] == "online" for server in servers)
     current_servers = [server for server in servers if server["status"] == "online"]
     gpus = [gpu for server in current_servers for gpu in server["gpus"]]
@@ -49,7 +47,9 @@ def fleet_stats(
     critical_incidents = sum(
         condition["severity"] == "critical" for condition in active_conditions
     )
-    active_incident_hosts = frozenset(host_incidents)
+    active_incident_hosts = frozenset(
+        str(condition["host"]) for condition in active_conditions
+    )
     actionable_conditions = [
         condition for condition in active_conditions if condition["actionable"]
     ]

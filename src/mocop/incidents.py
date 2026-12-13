@@ -17,7 +17,7 @@ from .incident_types import (
     IncidentState,
     OpenIncident,
 )
-from .models import ProbeResult, epoch_seconds, percentage
+from .models import JsonObject, ProbeResult, epoch_seconds, percentage
 from .storage_totals import is_shared_volume
 
 # Pending condition: latest reading, streak count and start, severity run count/start.
@@ -627,7 +627,7 @@ class IncidentTracker:
         self._active[result.host] = current
         return tuple(created)
 
-    def snapshot(self, limit: int) -> dict[str, object]:
+    def snapshot(self, limit: int) -> JsonObject:
         active = []
         for host in sorted(self._active):
             for key, condition in sorted(self._active[host].items()):

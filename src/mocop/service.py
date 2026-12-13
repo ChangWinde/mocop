@@ -29,6 +29,7 @@ from .maintenance import MaintenanceWindowConfig
 from .models import (
     GpuMetrics,
     GpuProcess,
+    JsonObject,
     ProbeResult,
     ServerState,
     percentage,
@@ -250,7 +251,7 @@ class StateStore:
         # event below it predates the host's removal and is withdrawn.
         self._host_event_floors: dict[str, int] = {}
 
-        def _notification_event_actionable(event) -> bool:
+        def _notification_event_actionable(event: IncidentEvent) -> bool:
             with self._condition:
                 if event.state == "resolved":
                     # The worker independently requires a successfully delivered
@@ -556,9 +557,9 @@ class StateStore:
         history_point: HostHistoryPoint | None = None
         gpu_history_points: tuple[tuple[str, GpuHistoryPoint], ...] = ()
         process_events: tuple[GpuProcessTransition, ...] = ()
-        incident_events = ()
-        notification_events = ()
-        correlations: tuple[dict[str, object], ...] = ()
+        incident_events: tuple[IncidentEvent, ...] = ()
+        notification_events: tuple[IncidentEvent, ...] = ()
+        correlations: tuple[JsonObject, ...] = ()
         with self._condition:
             # Folding the batch completion into this apply publishes both in
             # one revision instead of a separate record_poll_cycle publish.
@@ -769,7 +770,7 @@ class StateStore:
             now = self._utc_clock()
         return history_utilization(now, self._persistence, window_hours, host)
 
-    def incidents(self, limit: int) -> dict[str, object]:
+    def incidents(self, limit: int) -> JsonObject:
         with self._condition:
             self._refresh_maintenance_expiry_locked()
             self._refresh_incident_action_expiry_locked()
@@ -848,7 +849,7 @@ class StateStore:
                 "startedAt": self._started_at,
             }
 
-    def snapshot(self) -> dict[str, object]:
+    def snapshot(self) -> JsonObject:
         with self._condition:
             self._refresh_maintenance_expiry_locked()
             self._refresh_incident_action_expiry_locked()
@@ -858,7 +859,7 @@ class StateStore:
         # outside the lock without observing a torn state.
         return copy.deepcopy(projection)
 
-    def snapshot_view(self) -> dict[str, object]:
+    def snapshot_view(self) -> JsonObject:
         """Return the shared snapshot projection without a deep copy.
 
         The returned dict has exactly the same structure and content as
@@ -873,7 +874,7 @@ class StateStore:
 
     def wait_for_update(
         self, after_version: int, timeout_seconds: float
-    ) -> dict[str, object] | None:
+    ) -> JsonObject | None:
         with self._condition:
             self._refresh_maintenance_expiry_locked()
             self._refresh_incident_action_expiry_locked()
@@ -955,7 +956,7 @@ class StateStore:
                 host,
                 condition_key,
                 action.action,
-                action.to_dict()["until"],
+                utc_iso(action.until),
                 action.incident_started_at,
             )
             for (host, condition_key), action in sorted(
@@ -1039,7 +1040,7 @@ class StateStore:
                 self._startup_action_bindings.pop(key, None)
 
     def _decorate_incidents_locked(
-        self, items: list[dict[str, object]], now: datetime
+        self, items: list[JsonObject], now: datetime
     ) -> dict[str, MaintenanceWindowConfig]:
         """Mark maintenance, silence, and acknowledgement on active conditions.
 
@@ -1066,7 +1067,7 @@ class StateStore:
             )
             item["actionable"] = not (item["silenced"] or item["acknowledged"])
             item["action"] = action.action if action is not None else None
-            item["actionUntil"] = action.to_dict()["until"] if action else None
+            item["actionUntil"] = utc_iso(action.until) if action else None
             item["actionReason"] = action.reason if action is not None else None
             if window is not None:
                 item["maintenanceUntil"] = window.to_dict(now)["until"]
@@ -1379,7 +1380,7 @@ class StateStore:
             transport_retried=result.transport_retries > 0,
         )
 
-    def _snapshot_locked(self) -> dict[str, object]:
+    def _snapshot_locked(self) -> JsonObject:
         persistence_status, notification_status = self._refresh_adapter_status_locked()
         cache_key = (
             self._version,

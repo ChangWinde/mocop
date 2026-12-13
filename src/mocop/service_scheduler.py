@@ -13,7 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from heapq import nsmallest
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .config import MonitorConfig
 from .discovery import (
@@ -168,11 +168,11 @@ class MonitorService:
             except (OSError, ValueError):
                 discovery = None
             with self._config_lock:
+                known = self._discovered_hosts
                 if discovery is not None:
                     known = discovery.hosts
                     host_groups, topology = discovery.host_groups, discovery.topology
                 else:
-                    known = self._discovered_hosts
                     host_groups, topology = config.host_groups, config.topology
                 if known is not None:
                     self._discovered_hosts = tuple(
@@ -628,5 +628,5 @@ class MonitorService:
                 if host in active_hosts
             }
 
-    def _wake_scheduler(self, _future: Future[ProbeResult]) -> None:
+    def _wake_scheduler(self, _future: Future[Any]) -> None:
         self._scheduler_wakeup.set()

@@ -17,10 +17,10 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import SplitResult
 
 from .config import WebhookConfig
@@ -59,7 +59,9 @@ class WebhookSender(Protocol):
     def close(self, timeout_seconds: float = 0.0) -> None: ...
 
 
-AddressResolver = Callable[..., list[tuple[object, ...]]]
+# ``socket.getaddrinfo`` records: (family, type, protocol, name, address).
+AddressRecords = Sequence[tuple[Any, ...]]
+AddressResolver = Callable[..., AddressRecords]
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 
 
@@ -102,7 +104,7 @@ def validated_addresses(
 class _ResolutionTask:
     args: tuple[object, ...]
     kwargs: dict[str, object]
-    outcome: queue.SimpleQueue[object]
+    outcome: queue.SimpleQueue[AddressRecords | Exception]
 
 
 class BoundedResolver:
@@ -127,11 +129,11 @@ class BoundedResolver:
 
     def resolve(
         self, deadline: float, *args: object, **kwargs: object
-    ) -> list[tuple[object, ...]]:
+    ) -> AddressRecords:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("webhook DNS resolution deadline exceeded")
-        outcome: queue.SimpleQueue[object] = queue.SimpleQueue()
+        outcome: queue.SimpleQueue[AddressRecords | Exception] = queue.SimpleQueue()
         task = _ResolutionTask(args, dict(kwargs), outcome)
         with self._lock:
             if self._closed:
@@ -147,9 +149,9 @@ class BoundedResolver:
             value = task.outcome.get(timeout=remaining)
         except queue.Empty:
             raise TimeoutError("webhook DNS resolution deadline exceeded") from None
-        if isinstance(value, BaseException):
+        if isinstance(value, Exception):
             raise value
-        return value  # type: ignore[return-value]
+        return value
 
     def close(self, timeout_seconds: float = 0.2) -> None:
         deadline = time.monotonic() + max(0.0, timeout_seconds)
@@ -185,7 +187,7 @@ class BoundedResolver:
 def resolver_with_deadline(
     resolver: BoundedResolver, deadline: float
 ) -> AddressResolver:
-    def resolve(*args: object, **kwargs: object) -> list[tuple[object, ...]]:
+    def resolve(*args: object, **kwargs: object) -> AddressRecords:
         return resolver.resolve(deadline, *args, **kwargs)
 
     return resolve

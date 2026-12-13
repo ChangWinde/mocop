@@ -4,12 +4,13 @@ import json
 import os
 import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
+from .api_bodies import CollectorBody
 from .api_manifest import DASHBOARD_DURATIONS, WRITE_SCHEMAS
 from .api_schema import BodyError, validate_body
 from .config import (
@@ -29,7 +30,7 @@ from .discovery import (
     is_code_host_alias,
     resolve_host_discovery,
 )
-from .models import utc_after
+from .models import JsonObject, utc_after
 from .privatefiles import (
     acquire_private_lock,
     release_private_lock,
@@ -48,23 +49,21 @@ class InventoryRequestError(InventoryError):
 
 
 class DashboardConfigController(Protocol):
-    def snapshot(self) -> dict[str, object]: ...
+    def snapshot(self) -> JsonObject: ...
 
-    def topology(self) -> dict[str, object]: ...
+    def topology(self) -> JsonObject: ...
 
     def writable(self) -> bool: ...
 
-    def change(self, action: str, host: str) -> dict[str, object]: ...
+    def change(self, action: str, host: str) -> JsonObject: ...
 
-    def update_collector_settings(
-        self, settings: dict[str, object]
-    ) -> dict[str, object]: ...
+    def update_collector_settings(self, settings: CollectorBody) -> JsonObject: ...
 
     def update_maintenance(
         self, host: str, duration_seconds: int, reason: str
-    ) -> dict[str, object]: ...
+    ) -> JsonObject: ...
 
-    def update_host_group(self, host: str, group: str) -> dict[str, object]: ...
+    def update_host_group(self, host: str, group: str) -> JsonObject: ...
 
     def update_incident_action(
         self,
@@ -74,7 +73,7 @@ class DashboardConfigController(Protocol):
         duration_seconds: int,
         reason: str,
         incident_started_at: str | None = None,
-    ) -> dict[str, object]: ...
+    ) -> JsonObject: ...
 
 
 class ConfigInventory:
@@ -91,12 +90,12 @@ class ConfigInventory:
         self._on_config_changed = on_config_changed
         self._lock = threading.Lock()
 
-    def snapshot(self) -> dict[str, object]:
+    def snapshot(self) -> JsonObject:
         with self._lock:
             config = self._load()
             return self._snapshot(config)
 
-    def topology(self) -> dict[str, object]:
+    def topology(self) -> JsonObject:
         """Return configured or cached resolved display metadata."""
         with self._lock:
             config = self._load()
@@ -122,7 +121,7 @@ class ConfigInventory:
         """Report dashboard writability from file metadata alone (no SSH scan)."""
         return self._is_writable_target()
 
-    def change(self, action: str, host: str) -> dict[str, object]:
+    def change(self, action: str, host: str) -> JsonObject:
         if action not in {"add", "remove"}:
             raise InventoryRequestError("inventory action must be add or remove")
         if not isinstance(host, str) or not is_safe_alias(host):
@@ -185,7 +184,7 @@ class ConfigInventory:
             return response
 
     @staticmethod
-    def _remove_topology_host(data: dict[str, object], host: str) -> None:
+    def _remove_topology_host(data: JsonObject, host: str) -> None:
         topology = data.get("topology")
         if not isinstance(topology, dict):
             return
@@ -208,7 +207,7 @@ class ConfigInventory:
             return
         reachable = {root}
         pending = list(topology["links"])
-        retained: list[dict[str, object]] = []
+        retained: list[JsonObject] = []
         while pending:
             progressed = False
             remainder = []
@@ -227,7 +226,7 @@ class ConfigInventory:
         topology["links"] = retained
 
     @staticmethod
-    def _prune_incident_overrides(data: dict[str, Any]) -> None:
+    def _prune_incident_overrides(data: JsonObject) -> None:
         """Remove scoped overrides whose host or group no longer exists."""
         overrides = data.get("incident_overrides")
         if not isinstance(overrides, dict):
@@ -242,7 +241,7 @@ class ConfigInventory:
             for host in scoped.keys() - active:
                 del scoped[host]
 
-    def update_host_group(self, host: str, group: str) -> dict[str, object]:
+    def update_host_group(self, host: str, group: str) -> JsonObject:
         """Persist or clear one explicitly configured host's shared group."""
         if not isinstance(host, str) or not is_safe_alias(host):
             raise InventoryRequestError("host must be a safe OpenSSH alias")
@@ -275,7 +274,7 @@ class ConfigInventory:
 
     def update_maintenance(
         self, host: str, duration_seconds: int, reason: str
-    ) -> dict[str, object]:
+    ) -> JsonObject:
         """Persist or clear one explicitly configured maintenance window."""
         if not isinstance(host, str) or not is_safe_alias(host):
             raise InventoryRequestError("host must be a safe OpenSSH alias")
@@ -321,7 +320,7 @@ class ConfigInventory:
         duration_seconds: int,
         reason: str,
         incident_started_at: str | None = None,
-    ) -> dict[str, object]:
+    ) -> JsonObject:
         """Persist one bounded condition-level acknowledgement or silence."""
         if not isinstance(host, str) or not is_safe_alias(host):
             raise InventoryRequestError("incident host must be a safe alias")
@@ -377,9 +376,7 @@ class ConfigInventory:
             assert response is not None
             return response
 
-    def update_collector_settings(
-        self, settings: dict[str, object]
-    ) -> dict[str, object]:
+    def update_collector_settings(self, settings: CollectorBody) -> JsonObject:
         """Persist the dashboard's narrow collection-policy projection."""
         fields = {
             "pollIntervalSeconds": "poll_interval_seconds",
@@ -410,7 +407,7 @@ class ConfigInventory:
             return self._collector_settings(updated)
 
     @contextmanager
-    def _mutation_lock(self):
+    def _mutation_lock(self) -> Iterator[None]:
         """Serialize config transactions across threads and Mocop processes."""
         with self._lock:
             lock_path = self._config_path.with_name(f".{self._config_path.name}.lock")
@@ -440,7 +437,7 @@ class ConfigInventory:
     def _eligible_aliases(self, config: MonitorConfig) -> tuple[str, ...]:
         return self._discover(config).eligible_aliases
 
-    def _snapshot(self, config: MonitorConfig) -> dict[str, object]:
+    def _snapshot(self, config: MonitorConfig) -> JsonObject:
         discovery = self._discover(config)
         scanned = discovery.aliases
         eligible = discovery.eligible_aliases
@@ -484,7 +481,7 @@ class ConfigInventory:
         }
 
     @staticmethod
-    def _collector_settings(config: MonitorConfig) -> dict[str, object]:
+    def _collector_settings(config: MonitorConfig) -> JsonObject:
         # connectTimeoutSeconds is read-only context for the dashboard (the
         # probe timeout must exceed it); the write path keeps rejecting it.
         return {
@@ -494,7 +491,7 @@ class ConfigInventory:
             "maxWorkers": config.max_workers,
         }
 
-    def _read_object(self) -> dict[str, object]:
+    def _read_object(self) -> JsonObject:
         descriptor = -1
         try:
             descriptor = os.open(self._config_path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -541,10 +538,10 @@ class ConfigInventory:
 
     def _commit(
         self,
-        data: dict[str, object],
+        data: JsonObject,
         *,
-        prepare: Callable[[MonitorConfig], dict[str, object]] | None = None,
-    ) -> tuple[MonitorConfig, dict[str, object] | None]:
+        prepare: Callable[[MonitorConfig], JsonObject] | None = None,
+    ) -> tuple[MonitorConfig, JsonObject | None]:
         """Validate, save, and apply one edited document.
 
         ``prepare`` builds the response from the parsed configuration before

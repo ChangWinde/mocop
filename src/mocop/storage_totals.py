@@ -1,18 +1,18 @@
 """Fleet storage totals that count every volume once.
 
-Each host's probe already reports its own filesystems once per device. Across
-hosts, a shared filesystem (NFS, Lustre, GPFS, FUSE, ...) appears on every host
-that mounts it, so adding hosts together would repeat it; see
-``is_shared_volume``. Local filesystems are
-therefore summed per host and device, and shared ones once per device for the
-whole fleet. Local device names such as ``/dev/nvme0n1p2`` repeat across hosts
-and are distinct disks.
+Each host's probe already reports its filesystems once per device. A shared
+filesystem (NFS, Lustre, GPFS, FUSE, ...; see ``is_shared_volume``) appears on
+every host that mounts it, so it counts once per device for the whole fleet.
+Local device names such as ``/dev/nvme0n1p2`` repeat across hosts and are
+distinct disks, so those count per host and device.
 
 ``static/fleet-state.js`` applies the same rule in the browser;
 ``tests/fixtures/storage_totals.json`` pins both to one result.
 """
 
 from __future__ import annotations
+
+from .models import JsonObject
 
 SHARED_FILESYSTEMS = frozenset(
     {
@@ -43,10 +43,10 @@ def is_shared_volume(filesystem_type: str, device: str) -> bool:
     )
 
 
-def storage_totals(servers: list[dict[str, object]]) -> dict[str, dict[str, float]]:
+def storage_totals(servers: list[JsonObject]) -> dict[str, dict[str, float]]:
     """Local and shared storage over the online hosts' serialized disks."""
     local_used = local_total = 0.0
-    shared: dict[str, dict[str, object]] = {}
+    shared: dict[str, JsonObject] = {}
     for server in servers:
         system = server.get("system")
         if server.get("status") != "online" or not isinstance(system, dict):

@@ -280,14 +280,14 @@ def _run_lifecycle(args: argparse.Namespace) -> int:
     if args.command == "init":
         path = args.config or user_config_path()
         created = initialize_config(path, args.hosts)
-        next_steps = ("mocop doctor", "mocop service install")
+        init_steps = ("mocop doctor", "mocop service install")
         if as_json:
             _emit_json(
                 {
                     "ok": True,
                     "configPath": str(created),
                     "hostsAdded": len(args.hosts),
-                    "next": list(next_steps),
+                    "next": list(init_steps),
                 }
             )
             return 0

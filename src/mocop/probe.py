@@ -17,6 +17,7 @@ from .models import (
     PressureStallMetrics,
     PressureStallSample,
     ProbeResult,
+    ProbeStatus,
     SystemMetrics,
     utc_now,
 )
@@ -845,7 +846,7 @@ class OpenSshLinuxResourceProbe:
         transport_retries = 0
 
         def failure(
-            status: str, message: str, *, at: float | None = None
+            status: ProbeStatus, message: str, *, at: float | None = None
         ) -> ProbeResult:
             ended = time.monotonic() if at is None else at
             return ProbeResult(

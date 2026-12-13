@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from .config import ConnectionTopologyConfig
-from .models import epoch_seconds
+from .models import JsonObject, epoch_seconds
 
 # A relay or the monitor's own uplink failing takes many hosts down within
 # one collection cycle plus probe timeouts; genuine node failures are spread
@@ -18,9 +18,9 @@ SIMULTANEOUS_LOSS_MIN_SHARE = 0.5
 class IncidentCorrelator(Protocol):
     def correlate(
         self,
-        active_incidents: Sequence[dict[str, object]],
+        active_incidents: Sequence[JsonObject],
         monitored_hosts: frozenset[str],
-    ) -> tuple[dict[str, object], ...]: ...
+    ) -> tuple[JsonObject, ...]: ...
 
 
 class TopologyIncidentCorrelator:
@@ -36,9 +36,9 @@ class TopologyIncidentCorrelator:
 
     def correlate(
         self,
-        active_incidents: Sequence[dict[str, object]],
+        active_incidents: Sequence[JsonObject],
         monitored_hosts: frozenset[str],
-    ) -> tuple[dict[str, object], ...]:
+    ) -> tuple[JsonObject, ...]:
         affected = set(_actionable_connectivity(active_incidents, monitored_hosts))
         if len(affected) < 2:
             return ()
@@ -53,7 +53,7 @@ class TopologyIncidentCorrelator:
             key=lambda item: (-item[0], item[1]),
         )
         remaining = set(affected)
-        correlations = []
+        correlations: list[JsonObject] = []
         for _depth, anchor, candidate_hosts in candidates:
             hosts = sorted(candidate_hosts & remaining)
             if len(hosts) < 2:
@@ -102,8 +102,8 @@ class TopologyIncidentCorrelator:
 
 
 def _actionable_connectivity(
-    active_incidents: Sequence[dict[str, object]], monitored_hosts: frozenset[str]
-) -> dict[str, dict[str, object]]:
+    active_incidents: Sequence[JsonObject], monitored_hosts: frozenset[str]
+) -> dict[str, JsonObject]:
     return {
         str(item["host"]): item
         for item in active_incidents
@@ -127,9 +127,9 @@ class SimultaneousLossCorrelator:
 
     def correlate(
         self,
-        active_incidents: Sequence[dict[str, object]],
+        active_incidents: Sequence[JsonObject],
         monitored_hosts: frozenset[str],
-    ) -> tuple[dict[str, object], ...]:
+    ) -> tuple[JsonObject, ...]:
         affected = _actionable_connectivity(active_incidents, monitored_hosts)
         if not monitored_hosts or len(affected) < SIMULTANEOUS_LOSS_MIN_HOSTS:
             return ()
@@ -187,16 +187,16 @@ class CompositeIncidentCorrelator:
 
     def correlate(
         self,
-        active_incidents: Sequence[dict[str, object]],
+        active_incidents: Sequence[JsonObject],
         monitored_hosts: frozenset[str],
-    ) -> tuple[dict[str, object], ...]:
+    ) -> tuple[JsonObject, ...]:
         fleet = self._simultaneous.correlate(active_incidents, monitored_hosts)
-        covered = set(fleet[0]["hosts"]) if fleet else set()  # type: ignore[arg-type]
+        covered = set(fleet[0]["hosts"]) if fleet else set()
         others = tuple(
             correlation
             for correlator in self._correlators
             for correlation in correlator.correlate(active_incidents, monitored_hosts)
-            if not set(correlation["hosts"]) <= covered  # type: ignore[arg-type]
+            if not set(correlation["hosts"]) <= covered
         )
         return fleet + others
 

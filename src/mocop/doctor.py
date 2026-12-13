@@ -25,6 +25,7 @@ from . import probe
 from .config import MonitorConfig, is_safe_alias
 from .discovery import HostDiscoverySnapshot, OpenSshConfigHostSource
 from .lifecycle import user_unit_path
+from .models import JsonObject
 from .probe import (
     OpenSshLinuxResourceProbe,
     ResourceProbe,
@@ -441,8 +442,8 @@ def _diagnose_host(
             alias, config, profile=profile, collect=collection_probe is not None
         )
     deadline = time.monotonic() + budget_seconds
-    report: dict[str, object] = {"alias": alias, "warnings": []}
-    warnings: list[str] = report["warnings"]
+    warnings: list[str] = []
+    report: JsonObject = {"alias": alias, "warnings": warnings}
 
     if not is_safe_alias(alias):
         report["reachable"] = False
@@ -679,7 +680,7 @@ def _service_staleness() -> dict[str, object] | None:
     }
 
 
-def _warn_on_shared_control_paths(reports: list[dict[str, object]]) -> None:
+def _warn_on_shared_control_paths(reports: list[JsonObject]) -> None:
     """Warn every alias whose expanded ControlPath another alias also uses.
 
     `ssh -G` has already expanded %h/%p/%r tokens into concrete values, so
@@ -808,7 +809,7 @@ def _diagnose_remote_hosts(
     probe_connection: bool,
     profile: bool,
     collect: bool,
-) -> list[dict[str, object]]:
+) -> list[JsonObject]:
     """Diagnose hosts in parallel; an interrupt ends every child process."""
     if not hosts:
         return []
@@ -856,7 +857,7 @@ def _write_text_summary(
     config: MonitorConfig,
     discovery_warnings: tuple[str, ...],
     local_host: str | None,
-    reports: list[dict[str, object]],
+    reports: list[JsonObject],
     service: dict[str, object] | None,
     stdout: TextIO,
 ) -> None:
@@ -891,7 +892,7 @@ def _write_text_summary(
     stdout.write(f"service: {verdict}{source_note}\n")
 
 
-def _report_failed(report: dict[str, object]) -> bool:
+def _report_failed(report: JsonObject) -> bool:
     """A host fails on unreachability or a fatal profile/collection failure."""
     if report.get("reachable") is False:
         return True
@@ -909,7 +910,7 @@ def _report_failed(report: dict[str, object]) -> bool:
     return False
 
 
-def _write_text_report(report: dict[str, object], stdout: TextIO) -> None:
+def _write_text_report(report: JsonObject, stdout: TextIO) -> None:
     alias = report["alias"]
     reachable = report.get("reachable")
     if reachable is True:

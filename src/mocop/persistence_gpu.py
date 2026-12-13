@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from .models import JsonObject
 from .persistence_rollups import rollup_row, upsert_rollups
 
 
@@ -18,8 +19,8 @@ def gpu_cutoff(connection: sqlite3.Connection, cutoff: str) -> str:
 
 
 def filter_gpu_points(
-    points: tuple[dict[str, object], ...], cutoff: str
-) -> tuple[dict[str, object], ...]:
+    points: tuple[JsonObject, ...], cutoff: str
+) -> tuple[JsonObject, ...]:
     return tuple(
         point
         for point in points
