@@ -87,7 +87,11 @@ All notable changes are documented here. This project follows Semantic Versionin
 - Persistence status reports when GPU history is paused because the clock
   once jumped ahead by more than the retention. Every GPU sample was refused
   while the next host-history write turned the status healthy again.
-  OPERATIONS.md documents the reset.
+- GPU history resumes by itself, at most one hour after the corrected time,
+  when the clock jumped ahead by more than the retention. The stored
+  retention cutoff returns to the last hour that lost raw samples, so no
+  sample is counted twice; it stays after a clock that was set back.
+  OPERATIONS.md documents the remaining pauses and the manual reset.
 - History persistence keeps reporting "hourly rollups wait for retention to
   free space" until restart. The next successful history write cleared it,
   so status read healthy while every GPU sample was still rejected, and the
