@@ -3198,7 +3198,9 @@ class _BlockedTopologyPlanner:
         self.calls = 0
         self.fail = False
 
-    def resolve(self, aliases, _targets, _config):
+    def resolve(self, aliases, targets, _config):
+        if not targets:  # The real planner has nothing to ask either.
+            return SshRouteResolution(aliases, (), (), ())
         self.calls += 1
         if self.calls > 1:
             self.started.set()

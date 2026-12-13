@@ -193,7 +193,8 @@ during downtime fails open.
 `"topology"` mode Mocop periodically runs bounded `ssh -G` resolution without
 opening an SSH connection. Aliases referenced by effective `ProxyJump` or a
 recognizable SSH-backed `ProxyCommand` become infrastructure and are not admitted
-by automatic discovery. Explicit active `hosts` entries still win. The closest
+by automatic discovery, also when every host behind them is in `exclude_hosts`.
+Explicit active `hosts` entries still win. The closest
 resolved proxy alias becomes the inferred group. Direct targets sharing the same
 numbered alias prefix form a fallback group; explicit `host_groups` wins.
 Opaque proxy commands are represented by a non-sensitive synthetic node and
