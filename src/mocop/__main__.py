@@ -14,9 +14,10 @@ from pathlib import Path
 from . import client as api_client
 from .brief import render_brief
 from .cli_arguments import parse_arguments
-from .config import ConfigError, MonitorConfig
+from .config import MonitorConfig
 from .config_loader import load_config, load_private_config, resolve_config_path
 from .config_report import config_check_report, print_config_check_report
+from .config_values import ConfigError
 from .discovery import OpenSshConfigHostSource
 from .doctor import run_doctor
 from .inventory import ConfigInventory

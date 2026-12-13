@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import math
 import threading
 import time
 from collections import deque
@@ -19,6 +18,7 @@ from .config import (
     MonitorConfig,
     ThresholdConfig,
 )
+from .config_values import bounded_number
 from .correlation import create_incident_correlator
 from .diagnostics import diagnose_condition, sanitized_bundle
 from .fleet_stats import fleet_stats
@@ -373,16 +373,12 @@ class StateStore:
             return self._poll_interval_seconds
 
     def set_poll_interval_seconds(self, value: object) -> float:
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ValueError("poll interval must be a number")
-        interval = float(value)
-        if (
-            not math.isfinite(interval)
-            or not _MIN_RUNTIME_POLL_INTERVAL_SECONDS
-            <= interval
-            <= _MAX_RUNTIME_POLL_INTERVAL_SECONDS
-        ):
-            raise ValueError("poll interval must be between 1 and 3600 seconds")
+        interval = bounded_number(
+            value,
+            "poll interval",
+            _MIN_RUNTIME_POLL_INTERVAL_SECONDS,
+            _MAX_RUNTIME_POLL_INTERVAL_SECONDS,
+        )
         with self._condition:
             if interval == self._poll_interval_seconds:
                 return interval

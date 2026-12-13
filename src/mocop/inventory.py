@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import stat
-import tempfile
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -12,10 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
-from .api_manifest import DASHBOARD_DURATIONS
+from .api_manifest import DASHBOARD_DURATIONS, WRITE_SCHEMAS
+from .api_schema import BodyError, validate_body
 from .config import (
     BUNDLED_CONFIG_PATH,
-    ConfigError,
     MonitorConfig,
     is_safe_alias,
     is_valid_host_group,
@@ -23,7 +21,8 @@ from .config import (
     is_valid_incident_condition_key,
     is_valid_maintenance_reason,
 )
-from .config_loader import load_config
+from .config_loader import load_config, parse_config
+from .config_values import ConfigError, is_integer
 from .discovery import (
     HostDiscoverySnapshot,
     HostSource,
@@ -32,9 +31,9 @@ from .discovery import (
 )
 from .models import utc_after
 from .privatefiles import (
-    PRIVATE_FILE_MODE,
     acquire_private_lock,
     release_private_lock,
+    write_private_file,
 )
 
 _MAX_CONFIG_BYTES = 1_048_576
@@ -269,7 +268,6 @@ class ConfigInventory:
             raise InventoryRequestError("host must be a safe OpenSSH alias")
         if not is_valid_host_group(group, required=False):
             raise InventoryRequestError("host group is invalid")
-        assert isinstance(group, str)
         normalized_group = group.strip()
 
         with self._mutation_lock():
@@ -301,15 +299,12 @@ class ConfigInventory:
         """Persist or clear one explicitly configured maintenance window."""
         if not isinstance(host, str) or not is_safe_alias(host):
             raise InventoryRequestError("host must be a safe OpenSSH alias")
-        if (
-            isinstance(duration_seconds, bool)
-            or not isinstance(duration_seconds, int)
-            or duration_seconds not in DASHBOARD_DURATIONS
+        if not is_integer(duration_seconds) or (
+            duration_seconds not in DASHBOARD_DURATIONS
         ):
             raise InventoryRequestError("maintenance duration is not allowed")
         if not is_valid_maintenance_reason(reason, required=duration_seconds != 0):
             raise InventoryRequestError("maintenance reason is invalid")
-        assert isinstance(reason, str)
         normalized_reason = reason.strip()
 
         with self._mutation_lock():
@@ -355,8 +350,7 @@ class ConfigInventory:
         if action not in {"acknowledged", "silenced", "clear"}:
             raise InventoryRequestError("incident action is invalid")
         if (
-            isinstance(duration_seconds, bool)
-            or not isinstance(duration_seconds, int)
+            not is_integer(duration_seconds)
             or duration_seconds not in DASHBOARD_DURATIONS
             or (action == "clear") != (duration_seconds == 0)
         ):
@@ -412,49 +406,25 @@ class ConfigInventory:
             "probeTimeoutSeconds": "probe_timeout_seconds",
             "maxWorkers": "max_workers",
         }
-        if not settings or set(settings) - fields.keys():
-            raise InventoryRequestError("invalid collector settings schema")
+        try:
+            validate_body(WRITE_SCHEMAS["/api/settings/collector"], settings)
+        except BodyError as exc:
+            raise InventoryRequestError(str(exc)) from exc
 
         with self._mutation_lock():
             self._require_writable()
             config = self._load()
-            normalized: dict[str, float | int] = {}
-            for key, value in settings.items():
-                if key == "maxWorkers":
-                    if isinstance(value, bool) or not isinstance(value, int):
-                        raise InventoryRequestError("maxWorkers must be an integer")
-                    if not 1 <= value <= 64:
-                        raise InventoryRequestError("maxWorkers is outside safe bounds")
-                    normalized[key] = value
-                    continue
-                if isinstance(value, bool) or not isinstance(value, int | float):
-                    raise InventoryRequestError(f"{key} must be a finite number")
-                number = float(value)
-                if not math.isfinite(number):
-                    raise InventoryRequestError(f"{key} must be a finite number")
-                if key == "pollIntervalSeconds" and not 2 <= number <= 60:
-                    raise InventoryRequestError(
-                        "pollIntervalSeconds is outside dashboard bounds"
-                    )
-                if key == "probeTimeoutSeconds" and not 2 <= number <= 300:
-                    raise InventoryRequestError(
-                        "probeTimeoutSeconds is outside safe bounds"
-                    )
-                if (
-                    key == "probeTimeoutSeconds"
-                    and number <= config.connect_timeout_seconds
-                ):
-                    raise InventoryRequestError(
-                        "probeTimeoutSeconds must exceed the SSH connect timeout"
-                    )
-                normalized[key] = number
-
+            timeout = settings.get("probeTimeoutSeconds")
+            if timeout is not None and timeout <= config.connect_timeout_seconds:
+                raise InventoryRequestError(
+                    "probeTimeoutSeconds must exceed the SSH connect timeout"
+                )
             current = self._collector_settings(config)
-            if all(current[key] == value for key, value in normalized.items()):
+            if all(current[key] == value for key, value in settings.items()):
                 return current
 
             data = self._read_object()
-            for key, value in normalized.items():
+            for key, value in settings.items():
                 data[fields[key]] = value
             updated, _response = self._commit(data)
             return self._collector_settings(updated)
@@ -595,7 +565,20 @@ class ConfigInventory:
         *,
         prepare: Callable[[MonitorConfig], dict[str, object]] | None = None,
     ) -> tuple[MonitorConfig, dict[str, object] | None]:
-        updated, response = self._atomic_replace(data, prepare=prepare)
+        """Validate, save, and apply one edited document.
+
+        ``prepare`` builds the response from the parsed configuration before
+        anything is written, so a document it cannot project is never saved.
+        """
+        payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
+        try:
+            updated = parse_config(payload, self._config_path)
+            response = prepare(updated) if prepare is not None else None
+            write_private_file(self._config_path, payload)
+        except (OSError, ConfigError) as exc:
+            raise InventoryError("cluster configuration could not be updated") from exc
         try:
             self._on_config_changed(updated)
         except Exception as exc:
@@ -603,46 +586,3 @@ class ConfigInventory:
                 "configuration was saved but runtime synchronization failed"
             ) from exc
         return updated, response
-
-    def _atomic_replace(
-        self,
-        data: dict[str, object],
-        *,
-        prepare: Callable[[MonitorConfig], dict[str, object]] | None = None,
-    ) -> tuple[MonitorConfig, dict[str, object] | None]:
-        payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode(
-            "utf-8"
-        )
-        descriptor = -1
-        temporary_path: Path | None = None
-        try:
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{self._config_path.name}.",
-                suffix=".tmp",
-                dir=self._config_path.parent,
-            )
-            temporary_path = Path(temporary_name)
-            os.fchmod(descriptor, PRIVATE_FILE_MODE)
-            with os.fdopen(descriptor, "wb") as stream:
-                descriptor = -1
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            updated = load_config(temporary_path)
-            response = prepare(updated) if prepare is not None else None
-            # The private mode travels with the inode through the rename.
-            os.replace(temporary_path, self._config_path)
-            temporary_path = None
-            directory_descriptor = os.open(self._config_path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
-            return updated, response
-        except (OSError, ConfigError) as exc:
-            raise InventoryError("cluster configuration could not be updated") from exc
-        finally:
-            if descriptor >= 0:
-                os.close(descriptor)
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)

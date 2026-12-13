@@ -14,9 +14,9 @@ from mocop.config import (
     BUNDLED_CONFIG_PATH,
     CONFIG_ENV_VAR,
     CONFIG_MAX_BYTES,
-    ConfigError,
 )
 from mocop.config_loader import load_config, load_private_config, resolve_config_path
+from mocop.config_values import ConfigError
 
 
 def valid_config() -> dict[str, object]:
@@ -67,7 +67,7 @@ class ConfigTests(unittest.TestCase):
 import sys
 sys.path.insert(0, sys.argv[1])
 from mocop import config_loader
-from mocop.config import ConfigError
+from mocop.config_values import ConfigError
 try:
     getattr(config_loader, sys.argv[3])(sys.argv[2])
 except ConfigError as exc:
@@ -682,6 +682,80 @@ else:
             value["thresholds"] = invalid
             with self.assertRaisesRegex(ConfigError, "must be between"):
                 load_config(self.write(value))
+
+    def test_every_text_field_refuses_invisible_characters(self) -> None:
+        # One rule for every operator text: U+2028 was accepted as an incident
+        # reason, group, label, or mount but refused as a maintenance reason.
+        def fields(text: str) -> dict[str, dict[str, object]]:
+            action = {
+                "host": "gpu-1",
+                "condition_key": "cpu",
+                "action": "silenced",
+                "until": "2030-08-10T00:00:00Z",
+                "reason": "",
+            }
+            link = {"source": "jump", "target": "gpu-1", "transport": "ssh"}
+            window = {"until": "2030-08-10T00:00:00Z", "reason": text}
+            mounts = {"exclude_disk_mounts": [f"/{text}"]}
+            return {
+                "maintenance reason": {"maintenance_windows": {"gpu-1": window}},
+                "display name": {"host_overrides": {"gpu-1": {"display_name": text}}},
+                "host group": {"host_groups": {"gpu-1": text}},
+                "topology label": {
+                    "topology": {"root": "jump", "links": [{**link, "label": text}]}
+                },
+                "disk mount": {"incident_overrides": {"hosts": {"gpu-1": mounts}}},
+                "incident reason": {"incident_actions": [{**action, "reason": text}]},
+                "condition key": {
+                    "incident_actions": [{**action, "condition_key": text}]
+                },
+            }
+
+        for name, update in fields("rack A").items():
+            with self.subTest(field=name, text="visible"):
+                load_config(
+                    self.write({**valid_config(), "hosts": ["gpu-1"], **update})
+                )
+        for character in ("\u2028", "\u2029", "\x85", "\u200b", "\n"):
+            for name, update in fields(f"rack{character}A").items():
+                with (
+                    self.subTest(field=name, character=ascii(character)),
+                    self.assertRaises(ConfigError),
+                ):
+                    load_config(
+                        self.write({**valid_config(), "hosts": ["gpu-1"], **update})
+                    )
+
+    def test_number_rules_name_the_field_and_the_fault(self) -> None:
+        for update, expected in (
+            (
+                {"collection_stale_cycles": 3.5},
+                "collection_stale_cycles must be an integer",
+            ),
+            ({"max_workers": True}, "max_workers must be an integer"),
+            ({"retry_jitter_pct": "9"}, "retry_jitter_pct must be a number"),
+            (
+                {"retry_jitter_pct": float("nan")},
+                "retry_jitter_pct must be between 0 and 50",
+            ),
+            (
+                {"incidents": {"recovery_margin": float("inf")}},
+                "incidents.recovery_margin must be between 0 and 50",
+            ),
+            (
+                {"ssh_discovery": {"refresh_seconds": 30.0}},
+                "ssh_discovery.refresh_seconds must be an integer",
+            ),
+            (
+                {"updates": {"check_interval_seconds": True}},
+                "updates.check_interval_seconds must be an integer",
+            ),
+        ):
+            with (
+                self.subTest(expected=expected),
+                self.assertRaisesRegex(ConfigError, f"^{expected}$"),
+            ):
+                load_config(self.write({**valid_config(), **update}))
 
     def test_rejects_numbers_too_large_for_float_conversion(self) -> None:
         huge = 10**400
@@ -1325,7 +1399,7 @@ else:
         value["collection_stale_cycles"] = 5
         self.assertEqual(load_config(self.write(value)).collection_stale_cycles, 5)
 
-        for invalid in (1, 13, 3.5, True):
+        for invalid in (1, 13):
             with self.subTest(invalid=invalid):
                 value["collection_stale_cycles"] = invalid
                 with self.assertRaisesRegex(

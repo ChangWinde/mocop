@@ -1,18 +1,18 @@
 """Locate, read, and parse the operator configuration into ``MonitorConfig``.
 
 ``config`` owns the schema: limits, typed sections, and the validators that
-the HTTP layer and the configuration controller reuse. This module owns
-everything that turns a file into that schema: path resolution, bounded and
-private reads, strict JSON decoding, and one parser per configuration section.
-Section parsers run in a fixed order so a document with several problems
-always reports the same first one.
+the HTTP layer and the configuration controller reuse, built on the number and
+text rules in ``config_values``. This module owns everything that turns a file
+into that schema: path resolution, bounded and private reads, strict JSON
+decoding, and one parser per configuration section. Section parsers run in a
+fixed order so a document with several problems always reports the same first
+one.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import json
-import math
 import os
 import re
 import stat
@@ -34,14 +34,12 @@ from .config import (
     MAINTENANCE_REASON_MAX_LENGTH,
     TRUSTED_WEB_HOSTS_MAX_ENTRIES,
     USER_CONFIG_RELATIVE_PATH,
-    ConfigError,
     HostOverrideConfig,
     IncidentActionConfig,
     IncidentConfig,
     IncidentScopeOverrideConfig,
     MonitorConfig,
     ThresholdConfig,
-    _has_disallowed_text_characters,
     is_safe_alias,
     is_valid_host_group,
     is_valid_incident_action_reason,
@@ -54,14 +52,18 @@ from .config_integrations import (
     webhook_configs,
     workload_config,
 )
-from .discovery_policy import (
-    SshDiscoveryConfig,
-    SshDiscoveryPolicyError,
-    parse_ssh_discovery_config,
+from .config_values import (
+    ConfigError,
+    bounded_integer,
+    bounded_number,
+    has_only_visible_characters,
+    is_integer,
+    is_visible_text,
 )
+from .discovery_policy import SshDiscoveryConfig, parse_ssh_discovery_config
 from .hostnames import normalize_web_hostname
 from .maintenance import MaintenanceWindowConfig
-from .updates import UpdatesConfig, UpdatesPolicyError, parse_updates_config
+from .updates import UpdatesConfig, parse_updates_config
 
 _REQUIRED_KEYS = {
     "ssh_config",
@@ -136,42 +138,14 @@ _INCIDENT_SCOPE_OVERRIDE_KEYS = {"thresholds", "exclude_disk_mounts"}
 _UTC_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
-def _bounded_number(
-    data: dict[str, Any], key: str, minimum: float, maximum: float
-) -> float:
-    value = data.get(key)
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ConfigError(f"{key} must be a number")
-    # Compare before converting: float() overflows on huge JSON integers.
-    if not minimum <= value <= maximum:
-        raise ConfigError(f"{key} must be between {minimum} and {maximum}")
-    return float(value)
-
-
-def _bounded_integer(data: dict[str, Any], key: str, minimum: int, maximum: int) -> int:
-    value = data.get(key)
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ConfigError(f"{key} must be an integer")
-    if not minimum <= value <= maximum:
-        raise ConfigError(f"{key} must be between {minimum} and {maximum}")
-    return value
-
-
-def _optional_bounded_number(
-    data: dict[str, Any],
-    key: str,
-    label: str,
-    minimum: float,
-    maximum: float,
+def _optional_number(
+    data: dict[str, Any], section: str, key: str, minimum: float, maximum: float
 ) -> float | None:
+    """A bounded number, or ``None`` when the key is absent or null."""
     value = data.get(key)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ConfigError(f"{label} must be a number")
-    if not minimum <= value <= maximum:
-        raise ConfigError(f"{label} must be between {minimum} and {maximum}")
-    return float(value)
+    return bounded_number(value, f"{section}.{key}", minimum, maximum)
 
 
 def _string_list(data: dict[str, Any], key: str) -> tuple[str, ...]:
@@ -195,12 +169,7 @@ def _utc_timestamp(value: object, label: str) -> datetime:
 
 
 def _threshold_value(section: str, name: str, value: object) -> float:
-    maximum = _THRESHOLD_MAXIMUMS[name]
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ConfigError(f"{section}.{name} must be a number")
-    if not 0 <= value <= maximum:
-        raise ConfigError(f"{section}.{name} must be between 0 and {maximum}")
-    return float(value)
+    return bounded_number(value, f"{section}.{name}", 0, _THRESHOLD_MAXIMUMS[name])
 
 
 def _incident_scope_override(raw: object, label: str) -> IncidentScopeOverrideConfig:
@@ -225,10 +194,8 @@ def _incident_scope_override(raw: object, label: str) -> IncidentScopeOverrideCo
         or not all(
             isinstance(item, str)
             and item.startswith("/")
-            and 0 < len(item) <= 512
-            and not any(
-                unicodedata.category(character).startswith("C") for character in item
-            )
+            and len(item) <= 512
+            and has_only_visible_characters(item)
             for item in raw_mounts
         )
     ):
@@ -300,6 +267,12 @@ def _resolve_json_objects(node: Any, path: str, source: Path) -> Any:
     return node
 
 
+def _oversized(config_path: Path) -> ConfigError:
+    return ConfigError(
+        f"config file exceeds the {CONFIG_MAX_BYTES}-byte limit: {config_path}"
+    )
+
+
 def _read_config_bytes(descriptor: int, config_path: Path) -> bytes:
     """Read one regular config file without allowing unbounded allocation."""
     try:
@@ -307,9 +280,7 @@ def _read_config_bytes(descriptor: int, config_path: Path) -> bytes:
         if not stat.S_ISREG(metadata.st_mode):
             raise ConfigError(f"config file is not a regular file: {config_path}")
         if metadata.st_size > CONFIG_MAX_BYTES:
-            raise ConfigError(
-                f"config file exceeds the {CONFIG_MAX_BYTES}-byte limit: {config_path}"
-            )
+            raise _oversized(config_path)
         content = bytearray()
         while len(content) <= CONFIG_MAX_BYTES:
             chunk = os.read(
@@ -320,9 +291,7 @@ def _read_config_bytes(descriptor: int, config_path: Path) -> bytes:
             content.extend(chunk)
     except OSError as exc:
         raise ConfigError(f"cannot read config: {config_path}") from exc
-    raise ConfigError(
-        f"config file exceeds the {CONFIG_MAX_BYTES}-byte limit: {config_path}"
-    )
+    raise _oversized(config_path)
 
 
 def _read_config_path(config_path: Path) -> bytes:
@@ -422,15 +391,10 @@ def _policies(data: dict[str, Any]) -> tuple[SshDiscoveryConfig, UpdatesConfig]:
         raise ConfigError("ssh_config must be a non-empty path")
     if not isinstance(data["auto_discover"], bool):
         raise ConfigError("auto_discover must be true or false")
-    try:
-        ssh_discovery = parse_ssh_discovery_config(data.get("ssh_discovery", {}))
-    except SshDiscoveryPolicyError as exc:
-        raise ConfigError(str(exc)) from exc
-    try:
-        updates = parse_updates_config(data.get("updates", {}))
-    except UpdatesPolicyError as exc:
-        raise ConfigError(str(exc)) from exc
-    return ssh_discovery, updates
+    return (
+        parse_ssh_discovery_config(data.get("ssh_discovery", {})),
+        parse_updates_config(data.get("updates", {})),
+    )
 
 
 def _listen_host(data: dict[str, Any]) -> str:
@@ -481,13 +445,6 @@ def _local_host(
     return local_host
 
 
-def _optional_setting(
-    data: dict[str, Any], key: str, default: float, minimum: float, maximum: float
-) -> float:
-    """An optional top-level number checked like a required one."""
-    return _bounded_number({key: data.get(key, default)}, key, minimum, maximum)
-
-
 def _trusted_web_hosts(data: dict[str, Any]) -> tuple[str, ...]:
     raw_trusted_hosts = data.get("trusted_web_hosts", [])
     if (
@@ -522,17 +479,6 @@ def _trusted_web_hosts(data: dict[str, Any]) -> tuple[str, ...]:
             )
         trusted_web_hosts.append(f"*.{hostname}" if wildcard else hostname)
     return tuple(dict.fromkeys(trusted_web_hosts))
-
-
-def _bounded_optional_int(
-    data: dict[str, Any], key: str, default: int, minimum: int, maximum: int
-) -> int:
-    value = data.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ConfigError(f"{key} must be an integer")
-    if not minimum <= value <= maximum:
-        raise ConfigError(f"{key} must be between {minimum} and {maximum}")
-    return value
 
 
 def _thresholds(data: dict[str, Any]) -> ThresholdConfig:
@@ -580,11 +526,8 @@ def _expected_gpu_counts(
     expected: list[tuple[str, int]] = []
     for alias, count in raw.items():
         _explicit_alias("expected_gpu_counts", alias, hosts, excludes)
-        if isinstance(count, bool) or not isinstance(count, int):
-            raise ConfigError(f"expected_gpu_counts.{alias} must be an integer")
-        if not 0 <= count <= 256:
-            raise ConfigError(f"expected_gpu_counts.{alias} must be between 0 and 256")
-        expected.append((alias, count))
+        label = f"expected_gpu_counts.{alias}"
+        expected.append((alias, bounded_integer(count, label, 0, 256)))
     return tuple(expected)
 
 
@@ -614,31 +557,19 @@ def _host_overrides(
         display_name: str | None = None
         if "display_name" in raw_override:
             raw_display = raw_override["display_name"]
-            if (
-                not isinstance(raw_display, str)
-                or not raw_display.strip()
-                or len(raw_display.strip()) > DISPLAY_NAME_MAX_LENGTH
-                or _has_disallowed_text_characters(raw_display)
-            ):
+            if not is_visible_text(raw_display, DISPLAY_NAME_MAX_LENGTH, required=True):
                 raise ConfigError(
                     f"host_overrides.{alias}.display_name must be 1 to "
                     f"{DISPLAY_NAME_MAX_LENGTH} visible characters"
                 )
             display_name = raw_display.strip()
+        label = f"host_overrides.{alias}"
         override = HostOverrideConfig(
-            poll_interval_seconds=_optional_bounded_number(
-                raw_override,
-                "poll_interval_seconds",
-                f"host_overrides.{alias}.poll_interval_seconds",
-                1,
-                3600,
+            poll_interval_seconds=_optional_number(
+                raw_override, label, "poll_interval_seconds", 1, 3600
             ),
-            probe_timeout_seconds=_optional_bounded_number(
-                raw_override,
-                "probe_timeout_seconds",
-                f"host_overrides.{alias}.probe_timeout_seconds",
-                2,
-                300,
+            probe_timeout_seconds=_optional_number(
+                raw_override, label, "probe_timeout_seconds", 2, 300
             ),
             display_name=display_name,
         )
@@ -682,7 +613,6 @@ def _maintenance_window(alias: str, raw_window: object) -> MaintenanceWindowConf
             f"maintenance_windows.{alias}.reason must be at most "
             f"{MAINTENANCE_REASON_MAX_LENGTH} visible characters"
         )
-    assert isinstance(reason_value, str)
     reason = reason_value.strip()
     has_until = "until" in raw_window
     has_recurrence = "recurrence" in raw_window
@@ -709,11 +639,7 @@ def _maintenance_window(alias: str, raw_window: object) -> MaintenanceWindowConf
     weekday = recurrence.get("weekday")
     if daily == ("weekday" in recurrence):
         raise ConfigError(f"{label} must define exactly one of 'weekday' or 'daily'")
-    if not daily and (
-        not isinstance(weekday, int)
-        or isinstance(weekday, bool)
-        or not (0 <= weekday <= 6)
-    ):
+    if not daily and not (is_integer(weekday) and 0 <= weekday <= 6):
         raise ConfigError(f"{label}.weekday must be 0 (Monday) to 6 (Sunday)")
     start_value = recurrence.get("start")
     start_match = (
@@ -727,11 +653,7 @@ def _maintenance_window(alias: str, raw_window: object) -> MaintenanceWindowConf
     # An instance must end before the next one starts, so the duration stays
     # strictly below the period: a day for daily windows, a week for weekly.
     longest = 1_439 if daily else 10_079
-    if (
-        not isinstance(duration, int)
-        or isinstance(duration, bool)
-        or not (1 <= duration <= longest)
-    ):
+    if not is_integer(duration) or not 1 <= duration <= longest:
         raise ConfigError(
             f"{label}.duration_minutes must be 1 to {longest} "
             f"(less than one {'day' if daily else 'week'})"
@@ -766,7 +688,6 @@ def _host_groups(
                 f"host_groups.{alias} must be at most "
                 f"{HOST_GROUP_MAX_LENGTH} visible characters"
             )
-        assert isinstance(group_value, str)
         host_groups.append((alias, group_value.strip()))
     return tuple(host_groups)
 
@@ -818,7 +739,6 @@ def _incident_overrides(
             raise ConfigError(
                 f"incident_overrides.groups.{group} must reference a configured group"
             )
-        assert isinstance(group, str)
         group_incident_overrides.append(
             (
                 group.strip(),
@@ -839,26 +759,14 @@ def _incident_cycles(data: dict[str, Any]) -> IncidentConfig:
         raise ConfigError(f"unknown incident keys: {', '.join(unknown_incidents)}")
     incident_defaults = IncidentConfig()
 
+    def setting(name: str) -> object:
+        return incident_data.get(name, getattr(incident_defaults, name))
+
     def cycles(name: str) -> int:
-        value = incident_data.get(name, getattr(incident_defaults, name))
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ConfigError(f"incidents.{name} must be an integer")
-        if not 1 <= value <= 60:
-            raise ConfigError(f"incidents.{name} must be between 1 and 60")
-        return value
+        return bounded_integer(setting(name), f"incidents.{name}", 1, 60)
 
     def number(name: str, maximum: float) -> float:
-        value = incident_data.get(name, getattr(incident_defaults, name))
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            # Only floats can be non-finite; isfinite() overflows on huge ints.
-            or (isinstance(value, float) and not math.isfinite(value))
-        ):
-            raise ConfigError(f"incidents.{name} must be a number")
-        if not 0 <= value <= maximum:
-            raise ConfigError(f"incidents.{name} must be between 0 and {maximum:g}")
-        return float(value)
+        return bounded_number(setting(name), f"incidents.{name}", 0, maximum)
 
     return IncidentConfig(
         resource_open_cycles=cycles("resource_open_cycles"),
@@ -912,10 +820,6 @@ def _incident_actions(
         until = _utc_timestamp(raw_action.get("until"), f"{label}.until")
         if incident_started_at is not None:
             _utc_timestamp(incident_started_at, f"{label}.incident_started_at")
-        assert isinstance(condition_key, str)
-        assert isinstance(action, str)
-        assert isinstance(reason, str)
-        assert incident_started_at is None or isinstance(incident_started_at, str)
         key = (host, condition_key)
         if key in action_keys:
             raise ConfigError(f"{label} duplicates an incident action")
@@ -947,50 +851,55 @@ def _ssh_config_path(raw_ssh_config: str, config_path: Path) -> Path:
         raise ConfigError("ssh_config is not a valid filesystem path") from exc
 
 
-def _parse_config_bytes(content: bytes, config_path: Path) -> MonitorConfig:
+def parse_config(content: bytes, config_path: Path) -> MonitorConfig:
     """Parse one document section by section, in the documented order.
+
+    ``config_path`` is where the document lives or is about to be written:
+    relative paths inside it resolve against that directory.
 
     The order is part of the contract: a document with several problems
     reports the first one in this sequence, and cross-field rules run after
     both fields they relate have been accepted on their own.
     """
+    if len(content) > CONFIG_MAX_BYTES:
+        raise _oversized(config_path)
     data = _document(content, config_path)
     ssh_discovery, updates = _policies(data)
     hosts, excludes = _host_lists(data)
     local_host = _local_host(data, hosts, excludes)
     topology = connection_topology(data["topology"]) if "topology" in data else None
-    poll_interval = _bounded_number(data, "poll_interval_seconds", 1, 3600)
-    gpu_process_poll_interval = _optional_setting(
-        data, "gpu_process_poll_interval_seconds", 15, 2, 3600
+
+    def number(
+        key: str, minimum: float, maximum: float, default: float | None = None
+    ) -> float:
+        return bounded_number(data.get(key, default), key, minimum, maximum)
+
+    def integer(
+        key: str, minimum: int, maximum: int, default: int | None = None
+    ) -> int:
+        return bounded_integer(data.get(key, default), key, minimum, maximum)
+
+    poll_interval = number("poll_interval_seconds", 1, 3600)
+    gpu_process_poll_interval = number(
+        "gpu_process_poll_interval_seconds", 2, 3600, default=15
     )
-    probe_timeout = _bounded_number(data, "probe_timeout_seconds", 2, 300)
-    connect_timeout = _bounded_integer(data, "connect_timeout_seconds", 1, 120)
-    max_output_bytes = _bounded_integer(
-        {"max_output_bytes": data.get("max_output_bytes", 2_097_152)},
-        "max_output_bytes",
-        65_536,
-        16_777_216,
+    probe_timeout = number("probe_timeout_seconds", 2, 300)
+    connect_timeout = integer("connect_timeout_seconds", 1, 120)
+    max_output_bytes = integer(
+        "max_output_bytes", 65_536, 16_777_216, default=2_097_152
     )
-    max_workers = _bounded_integer(data, "max_workers", 1, 64)
-    listen_port = _bounded_integer(data, "listen_port", 1, 65535)
+    max_workers = integer("max_workers", 1, 64)
+    listen_port = integer("listen_port", 1, 65535)
     trusted_web_hosts = _trusted_web_hosts(data)
     authentication = data.get("authentication", "bearer")
     if authentication not in ("bearer", "none"):
         raise ConfigError('authentication must be "bearer" or "none"')
-    history_points = _bounded_optional_int(data, "history_points", 720, 12, 8640)
-    incident_history_points = _bounded_optional_int(
-        data, "incident_history_points", 500, 20, 5000
-    )
-    collection_stale_cycles = data.get("collection_stale_cycles", 3)
-    if (
-        isinstance(collection_stale_cycles, bool)
-        or not isinstance(collection_stale_cycles, int)
-        or not 2 <= collection_stale_cycles <= 12
-    ):
-        raise ConfigError("collection_stale_cycles must be between 2 and 12")
-    retry_jitter_pct = _optional_setting(data, "retry_jitter_pct", 15, 0, 50)
-    manual_probe_cooldown_seconds = _optional_setting(
-        data, "manual_probe_cooldown_seconds", 5, 1, 300
+    history_points = integer("history_points", 12, 8640, default=720)
+    incident_history_points = integer("incident_history_points", 20, 5000, default=500)
+    collection_stale_cycles = integer("collection_stale_cycles", 2, 12, default=3)
+    retry_jitter_pct = number("retry_jitter_pct", 0, 50, default=15)
+    manual_probe_cooldown_seconds = number(
+        "manual_probe_cooldown_seconds", 1, 300, default=5
     )
 
     persistence = persistence_config(data)
@@ -1056,7 +965,7 @@ def _parse_config_bytes(content: bytes, config_path: Path) -> MonitorConfig:
 def load_config(path: Path | str | None = None) -> MonitorConfig:
     """Load a bounded configuration for an operator-controlled foreground run."""
     config_path = resolve_config_path(path)
-    return _parse_config_bytes(_read_config_path(config_path), config_path)
+    return parse_config(_read_config_path(config_path), config_path)
 
 
 def load_private_config(path: Path | str) -> MonitorConfig:
@@ -1070,7 +979,7 @@ def load_private_config(path: Path | str) -> MonitorConfig:
         config_path = Path(os.path.abspath(Path(path).expanduser()))
     except (RuntimeError, UnicodeError, OSError) as exc:
         raise ConfigError("managed config path is invalid") from exc
-    return _parse_config_bytes(_read_private_config_path(config_path), config_path)
+    return parse_config(_read_private_config_path(config_path), config_path)
 
 
 def load_private_config_document(
@@ -1082,5 +991,5 @@ def load_private_config_document(
     except (RuntimeError, UnicodeError, OSError) as exc:
         raise ConfigError("managed config path is invalid") from exc
     content = _read_private_config_path(config_path)
-    config = _parse_config_bytes(content, config_path)
+    config = parse_config(content, config_path)
     return json.loads(content), config

@@ -7,24 +7,23 @@ import os
 import secrets
 import stat
 import subprocess
-import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .config import (
     BUNDLED_CONFIG_PATH,
-    ConfigError,
     MonitorConfig,
     is_safe_alias,
 )
-from .config_loader import load_config, load_private_config
+from .config_loader import load_private_config, parse_config
+from .config_values import ConfigError
 from .hostnames import local_connect_host
 from .privatefiles import (
-    PRIVATE_FILE_MODE,
     acquire_private_lock,
     is_private_regular_file,
     release_private_lock,
+    write_private_file,
 )
 
 SERVICE_NAME = "mocop.service"
@@ -74,23 +73,13 @@ def access_token_path(config_path: Path) -> Path:
 def ensure_access_token(config_path: Path) -> Path:
     """Create or validate the private per-install dashboard credential."""
     path = access_token_path(config_path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    token = secrets.token_urlsafe(32)
+    token = f"{secrets.token_urlsafe(32)}\n".encode("ascii")
     try:
-        descriptor = os.open(path, flags, PRIVATE_FILE_MODE)
+        write_private_file(path, token, exclusive=True)
     except FileExistsError:
         read_access_token(path)
-        return path
     except OSError as exc:
         raise LifecycleError("cannot create dashboard access token") from exc
-    try:
-        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
-            stream.write(token + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-    except OSError as exc:
-        path.unlink(missing_ok=True)
-        raise LifecycleError("cannot write dashboard access token") from exc
     return path
 
 
@@ -165,28 +154,19 @@ def initialize_config(
         data["host_overrides"] = {normalized_local: {"display_name": display_name}}
     payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if os.path.lexists(target):
+        raise LifecycleError(f"configuration already exists: {target}")
     try:
-        descriptor = os.open(target, flags, PRIVATE_FILE_MODE)
+        parse_config(payload, target)
+    except ConfigError as exc:
+        raise LifecycleError(f"cannot create valid configuration: {exc}") from exc
+    try:
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_file(target, payload, exclusive=True)
     except FileExistsError as exc:
         raise LifecycleError(f"configuration already exists: {target}") from exc
     except OSError as exc:
         raise LifecycleError(f"cannot create configuration: {target}") from exc
-
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except OSError as exc:
-        target.unlink(missing_ok=True)
-        raise LifecycleError(f"cannot write configuration: {target}") from exc
-    try:
-        load_config(target)
-    except ConfigError as exc:
-        target.unlink(missing_ok=True)
-        raise LifecycleError(f"cannot create valid configuration: {exc}") from exc
     return target
 
 
@@ -297,35 +277,6 @@ def _run_systemctl(arguments: tuple[str, ...]) -> int:
     return completed.returncode
 
 
-def _atomic_write(path: Path, content: str, mode: int) -> None:
-    _atomic_write_bytes(path, content.encode("utf-8"), mode)
-
-
-def _atomic_write_bytes(path: Path, content: bytes, mode: int) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = -1
-    temporary: Path | None = None
-    try:
-        descriptor, raw_temporary = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-        )
-        temporary = Path(raw_temporary)
-        os.fchmod(descriptor, mode)
-        with os.fdopen(descriptor, "wb") as stream:
-            descriptor = -1
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        path.chmod(mode)
-    except OSError as exc:
-        if descriptor >= 0:
-            os.close(descriptor)
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        raise LifecycleError(f"cannot write service unit: {path}") from exc
-
-
 class UserServiceManager:
     """Manage only mocop's user-level systemd unit through fixed commands."""
 
@@ -414,7 +365,12 @@ class UserServiceManager:
                 == 0
             )
             self._unit_mutated = True
-            _atomic_write(self.unit_path, unit, 0o644)
+            try:
+                write_private_file(self.unit_path, unit.encode("utf-8"), mode=0o644)
+            except OSError as exc:
+                raise LifecycleError(
+                    f"cannot write service unit: {self.unit_path}"
+                ) from exc
             self._checked("daemon-reload")
             # An absolute path makes systemd link the exact lexical unit into
             # the running user manager even when this shell's XDG environment
@@ -454,7 +410,7 @@ class UserServiceManager:
                 self.unit_path.unlink(missing_ok=True)
             elif kind == "regular":
                 assert isinstance(payload, bytes)
-                _atomic_write_bytes(self.unit_path, payload, mode)
+                write_private_file(self.unit_path, payload, mode=mode)
             else:
                 assert kind == "symlink" and isinstance(payload, str)
                 temporary = self.unit_path.with_name(

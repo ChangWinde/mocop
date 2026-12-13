@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
+from typing import TypeGuard
 
-from .discovery_policy import (
-    SshDiscoveryConfig,
-)
+from .config_values import has_only_visible_characters, is_visible_text
+from .discovery_policy import SshDiscoveryConfig
 from .maintenance import MaintenanceWindowConfig
 from .models import utc_iso
 from .updates import UpdatesConfig
@@ -31,12 +30,6 @@ TOPOLOGY_TRANSPORTS = frozenset({"ssh", "frp-stcp", "frp-xtcp", "vpn"})
 TRUSTED_WEB_HOSTS_MAX_ENTRIES = 32
 CONFIG_MAX_BYTES = 1_048_576
 CONFIG_MAX_HOST_ALIASES = 1_024
-
-
-class ConfigError(ValueError):
-    """Raised when monitor configuration is invalid."""
-
-    code = "INVALID_CONFIG"
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,53 +238,22 @@ def is_safe_alias(value: str) -> bool:
     return bool(_SAFE_ALIAS.fullmatch(value))
 
 
-def _has_disallowed_text_characters(value: str) -> bool:
-    """Reject control/format characters plus line and paragraph separators."""
-    for character in value:
-        category = unicodedata.category(character)
-        if category.startswith("C") or category in ("Zl", "Zp"):
-            return True
-    return False
+def is_valid_maintenance_reason(value: object, *, required: bool) -> TypeGuard[str]:
+    return is_visible_text(value, MAINTENANCE_REASON_MAX_LENGTH, required=required)
 
 
-def is_valid_maintenance_reason(value: object, *, required: bool) -> bool:
-    if not isinstance(value, str):
-        return False
-    normalized = value.strip()
-    return (
-        (bool(normalized) or not required)
-        and len(normalized) <= MAINTENANCE_REASON_MAX_LENGTH
-        and not _has_disallowed_text_characters(value)
-    )
+def is_valid_incident_action_reason(value: object) -> TypeGuard[str]:
+    return is_visible_text(value, INCIDENT_ACTION_REASON_MAX_LENGTH, required=False)
 
 
-def is_valid_incident_action_reason(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    return len(value.strip()) <= INCIDENT_ACTION_REASON_MAX_LENGTH and not any(
-        unicodedata.category(character).startswith("C") for character in value
-    )
-
-
-def is_valid_incident_condition_key(value: object) -> bool:
+def is_valid_incident_condition_key(value: object) -> TypeGuard[str]:
+    """An opaque key compared verbatim, so its bound covers the raw text."""
     return (
         isinstance(value, str)
-        and bool(value)
-        and len(value) <= INCIDENT_ACTION_KEY_MAX_LENGTH
-        and not any(
-            unicodedata.category(character).startswith("C") for character in value
-        )
+        and 0 < len(value) <= INCIDENT_ACTION_KEY_MAX_LENGTH
+        and has_only_visible_characters(value)
     )
 
 
-def is_valid_host_group(value: object, *, required: bool) -> bool:
-    if not isinstance(value, str):
-        return False
-    normalized = value.strip()
-    return (
-        (bool(normalized) or not required)
-        and len(normalized) <= HOST_GROUP_MAX_LENGTH
-        and not any(
-            unicodedata.category(character).startswith("C") for character in value
-        )
-    )
+def is_valid_host_group(value: object, *, required: bool) -> TypeGuard[str]:
+    return is_visible_text(value, HOST_GROUP_MAX_LENGTH, required=required)

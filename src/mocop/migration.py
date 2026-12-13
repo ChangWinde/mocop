@@ -6,10 +6,11 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import ConfigError, MonitorConfig, is_safe_alias
-from .config_loader import load_private_config, load_private_config_document
+from .config import MonitorConfig, is_safe_alias
+from .config_loader import load_private_config_document, parse_config
+from .config_values import ConfigError
 from .lifecycle import LifecycleError
-from .privatefiles import PRIVATE_FILE_MODE
+from .privatefiles import write_private_file
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,23 +109,16 @@ def _write_private_target(path: Path, data: dict[str, object]) -> None:
             "new installation receives a fresh capability"
         )
     payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     try:
-        descriptor = os.open(path, flags, PRIVATE_FILE_MODE)
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
+        parse_config(payload, path)
+    except ConfigError as exc:
+        raise LifecycleError(f"migrated configuration is invalid: {exc}") from exc
+    try:
+        write_private_file(path, payload, exclusive=True)
     except FileExistsError as exc:
         raise LifecycleError(f"migration target already exists: {path}") from exc
     except OSError as exc:
-        path.unlink(missing_ok=True)
         raise LifecycleError("cannot write migrated configuration") from exc
-    try:
-        load_private_config(path)
-    except (ConfigError, OSError, UnicodeError) as exc:
-        path.unlink(missing_ok=True)
-        raise LifecycleError(f"migrated configuration is invalid: {exc}") from exc
 
 
 def migrate_config(

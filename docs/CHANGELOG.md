@@ -65,6 +65,21 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- A crash while `mocop init`, `mocop deploy`, or `mocop service install`
+  writes the configuration or access token no longer blocks the next run.
+  They wrote the final path in place, so an interrupted write left a partial
+  file that the next run refused as "configuration already exists" or
+  "access token must be a private file". Every private file is now synced
+  under a temporary name and published in one step.
+- `mocop service install` releases its lifecycle lock when it fails and the
+  old unit cannot be restored either; the lock stayed held for the life of
+  the process.
+- Every operator text (maintenance and incident reasons, display names, host
+  groups, topology labels, condition keys, excluded mounts, and the `gpu` and
+  `model` query parameters) refuses the same invisible characters. U+2028 and
+  U+2029 were refused in a maintenance reason but accepted elsewhere.
+- A configuration integer of the wrong type says "must be an integer"
+  everywhere; some fields reported only their range.
 - History persistence keeps reporting "hourly rollups wait for retention to
   free space" until restart. The next successful history write cleared it,
   so status read healthy while every GPU sample was still rejected, and the

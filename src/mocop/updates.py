@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Protocol
 
 from . import __version__
+from .config_values import ConfigError, bounded_integer
 from .models import utc_now
 
 
@@ -49,10 +50,6 @@ _UPDATE_KEYS = {"mode", "check_interval_seconds"}
 _UPDATE_MODES = frozenset({"off", "check", "self-update"})
 
 
-class UpdatesPolicyError(ValueError):
-    pass
-
-
 @dataclass(frozen=True, slots=True)
 class UpdatesConfig:
     """Release-currency policy; the shipped default performs no requests."""
@@ -63,21 +60,16 @@ class UpdatesConfig:
 
 def parse_updates_config(raw: object) -> UpdatesConfig:
     if not isinstance(raw, dict) or set(raw) - _UPDATE_KEYS:
-        raise UpdatesPolicyError(
-            "updates must contain only mode and check_interval_seconds"
-        )
+        raise ConfigError("updates must contain only mode and check_interval_seconds")
     mode = raw.get("mode", "off")
     if not isinstance(mode, str) or mode not in _UPDATE_MODES:
-        raise UpdatesPolicyError("updates.mode must be off, check, or self-update")
-    interval = raw.get("check_interval_seconds", 21_600)
-    if (
-        isinstance(interval, bool)
-        or not isinstance(interval, int)
-        or not 3_600 <= interval <= 86_400
-    ):
-        raise UpdatesPolicyError(
-            "updates.check_interval_seconds must be between 3600 and 86400"
-        )
+        raise ConfigError("updates.mode must be off, check, or self-update")
+    interval = bounded_integer(
+        raw.get("check_interval_seconds", 21_600),
+        "updates.check_interval_seconds",
+        3_600,
+        86_400,
+    )
     return UpdatesConfig(mode=mode, check_interval_seconds=interval)
 
 

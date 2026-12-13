@@ -1,16 +1,13 @@
-"""Dependency-free parsing for the SSH inventory discovery policy."""
+"""Parsing for the SSH inventory discovery policy."""
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+
+from .config_values import ConfigError, bounded_integer, bounded_number
 
 _SSH_DISCOVERY_KEYS = {"mode", "refresh_seconds", "resolve_timeout_seconds"}
 _SSH_DISCOVERY_MODES = frozenset({"aliases", "topology"})
-
-
-class SshDiscoveryPolicyError(ValueError):
-    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,34 +21,22 @@ class SshDiscoveryConfig:
 
 def parse_ssh_discovery_config(raw: object) -> SshDiscoveryConfig:
     if not isinstance(raw, dict) or set(raw) - _SSH_DISCOVERY_KEYS:
-        raise SshDiscoveryPolicyError(
+        raise ConfigError(
             "ssh_discovery must contain only mode, refresh_seconds, and "
             "resolve_timeout_seconds"
         )
     mode = raw.get("mode", "aliases")
     if not isinstance(mode, str) or mode not in _SSH_DISCOVERY_MODES:
-        raise SshDiscoveryPolicyError("ssh_discovery.mode must be aliases or topology")
-    refresh = raw.get("refresh_seconds", 300)
-    if (
-        isinstance(refresh, bool)
-        or not isinstance(refresh, int)
-        or not 30 <= refresh <= 3600
-    ):
-        raise SshDiscoveryPolicyError(
-            "ssh_discovery.refresh_seconds must be between 30 and 3600"
-        )
-    timeout = raw.get("resolve_timeout_seconds", 3)
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, int | float)
-        or not 1 <= timeout <= 30
-        or not math.isfinite(timeout)
-    ):
-        raise SshDiscoveryPolicyError(
-            "ssh_discovery.resolve_timeout_seconds must be between 1 and 30"
-        )
+        raise ConfigError("ssh_discovery.mode must be aliases or topology")
     return SshDiscoveryConfig(
         mode=mode,
-        refresh_seconds=refresh,
-        resolve_timeout_seconds=float(timeout),
+        refresh_seconds=bounded_integer(
+            raw.get("refresh_seconds", 300), "ssh_discovery.refresh_seconds", 30, 3600
+        ),
+        resolve_timeout_seconds=bounded_number(
+            raw.get("resolve_timeout_seconds", 3),
+            "ssh_discovery.resolve_timeout_seconds",
+            1,
+            30,
+        ),
     )
