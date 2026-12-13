@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import replace
 
+from .incident_types import IncidentEvent
 from .persistence_records import _IncidentStateWrite, _IncidentWrite, _Write
 
 CriteriaCache = dict[tuple[str, str], float | None]
@@ -21,6 +22,7 @@ def prepare_incident_write(
     connection: sqlite3.Connection, item: _Write, cache: CriteriaCache
 ) -> _Write:
     """Mutate only a batch-local cache; the caller publishes it after commit."""
+    events: tuple[IncidentEvent, ...]
     if isinstance(item, _IncidentWrite):
         events = (item.event,)
     elif isinstance(item, _IncidentStateWrite):

@@ -60,7 +60,8 @@ def decode_process_rows(
             continue
         workload = None
         parsed: object = None
-        if isinstance(raw_workload, str) and len(raw_workload) <= 16_384:
+        raw_length = len(raw_workload) if isinstance(raw_workload, str) else 0
+        if isinstance(raw_workload, str) and raw_length <= 16_384:
             try:
                 parsed = json.loads(raw_workload)
             except json.JSONDecodeError:
@@ -92,7 +93,7 @@ def decode_process_rows(
             host = restored_host
             gpu_id = restored_gpu_id
             workload = restored_workload
-        elif isinstance(parsed, dict) and len(raw_workload) <= 4096:
+        elif isinstance(parsed, dict) and raw_length <= 4096:
             first_seen_at = parsed.pop(FIRST_SEEN_KEY, None)
             workload = parsed or None
         if not (isinstance(first_seen_at, str) and 0 < len(first_seen_at) <= 64):

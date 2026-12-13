@@ -10,9 +10,19 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, cast
 from urllib.parse import SplitResult, urlsplit
 
 from . import __version__
+from .api_bodies import (
+    CollectorBody,
+    EmptyBody,
+    HostBody,
+    HostGroupBody,
+    IncidentActionBody,
+    MaintenanceBody,
+    ProbeBody,
+)
 from .api_describe import describe_meta
 from .api_manifest import (
     AUTHENTICATION_MODES,
@@ -46,6 +56,7 @@ from .metrics import (
     OpenMetricsLimitError,
     render_openmetrics,
 )
+from .models import JsonObject
 from .service import ProbeControl, StateStore
 from .static_assets import (
     STATIC_ROUTES as _STATIC_ROUTES,
@@ -150,7 +161,8 @@ class MonitorHttpServer(ThreadingHTTPServer):
         self._metrics_cache_payload = b""
         super().__init__(address, MonitorRequestHandler)
 
-    def process_request(
+    # A TCP server always receives a stream socket, never a datagram pair.
+    def process_request(  # type: ignore[override]
         self, request: socket.socket, client_address: tuple[str, int]
     ) -> None:
         if not self._connection_slots.acquire(blocking=False):
@@ -166,7 +178,7 @@ class MonitorHttpServer(ThreadingHTTPServer):
             self._connection_slots.release()
             raise
 
-    def process_request_thread(
+    def process_request_thread(  # type: ignore[override]
         self, request: socket.socket, client_address: tuple[str, int]
     ) -> None:
         try:
@@ -221,14 +233,16 @@ class MonitorHttpServer(ThreadingHTTPServer):
                 self._metrics_cache_key = key
             return self._metrics_cache_payload
 
-    def handle_error(self, request: object, client_address: tuple[str, int]) -> None:
+    def handle_error(  # type: ignore[override]
+        self, request: socket.socket, client_address: tuple[str, int]
+    ) -> None:
         """Ignore expected client disconnects while preserving real server errors."""
         error = sys.exc_info()[1]
         if isinstance(
             error, BrokenPipeError | ConnectionResetError | ConnectionAbortedError
         ):
             return
-        super().handle_error(request, client_address)  # type: ignore[arg-type]
+        super().handle_error(request, client_address)
 
 
 class MonitorRequestHandler(BaseHTTPRequestHandler):
@@ -259,8 +273,10 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
         the fallback then applies authentication and the stable JSON 404/405
         contract for API-family paths while retaining HTML for static paths.
         """
-        if code == HTTPStatus.NOT_IMPLEMENTED and getattr(self, "command", ""):
-            self._unsupported_method(self.command)
+        # Unset or None until the request line has parsed.
+        method: str | None = getattr(self, "command", None)
+        if code == HTTPStatus.NOT_IMPLEMENTED and method:
+            self._unsupported_method(method)
             return
         super().send_error(code, message, explain)
 
@@ -326,9 +342,9 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
 
     @property
     def monitor_server(self) -> MonitorHttpServer:
-        return self.server  # type: ignore[return-value]
+        return cast(MonitorHttpServer, self.server)
 
-    def _read_only_snapshot(self) -> dict[str, object]:
+    def _read_only_snapshot(self) -> JsonObject:
         """Return the cached read-only state projection for serialization."""
         return self.monitor_server.state.snapshot_view()
 
@@ -563,11 +579,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if not self._is_dashboard_request():
-            self._send_error(
-                "same-origin dashboard request required",
-                HTTPStatus.FORBIDDEN,
-                code="UNTRUSTED_ORIGIN",
-            )
+            self._refuse_foreign_request()
             return
         content_type = (
             self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -601,13 +613,13 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             timer.daemon = True
             timer.start()
             try:
-                body = self.rfile.read(content_length)
+                content = self.rfile.read(content_length)
             finally:
                 timer.cancel()
                 timer.join()
-            if len(body) != content_length:
+            if len(content) != content_length:
                 return
-            payload = decode_json_body(body)
+            payload = decode_json_body(content)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             self._send_error(
                 "invalid JSON body", HTTPStatus.BAD_REQUEST, code="INVALID_JSON"
@@ -622,18 +634,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
                 str(error), HTTPStatus.BAD_REQUEST, code=error.code, field=error.field
             )
             return
-        handlers: dict[str, Callable[[dict[str, object]], None]] = {
-            "/api/settings/hosts": self._change_inventory,
-            "/api/settings/collector": self._change_collector_settings,
-            "/api/settings/maintenance": self._change_maintenance,
-            "/api/settings/host-group": self._change_host_group,
-            "/api/settings/incident-action": self._change_incident_action,
-            "/api/probe": self._request_probe,
-            "/api/notifications/test": self._test_notifications,
-            "/api/service/restart": self._restart_service,
-            "/api/update/apply": self._apply_update,
-        }
-        handlers[request_url.path](body)
+        WRITE_HANDLERS[request_url.path](self, body)
 
     def _unsupported_method(self, method: str) -> None:
         self.close_connection = True
@@ -653,7 +654,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
     def do_TRACE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._unsupported_method("TRACE")
 
-    def _request_probe(self, body: dict[str, object]) -> None:
+    def _request_probe(self, body: ProbeBody) -> None:
         control = self.monitor_server.probe_control
         if control is None:
             self._send_error(
@@ -682,7 +683,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
                 extra_headers = (("Retry-After", str(max(0, math.ceil(retry_after)))),)
         self._send_json(result, response_status, extra_headers)
 
-    def _test_notifications(self, _body: dict[str, object]) -> None:
+    def _test_notifications(self, _body: EmptyBody) -> None:
         notifications = self._read_only_snapshot().get("notifications")
         if not (isinstance(notifications, dict) and notifications.get("enabled")):
             self._send_error(
@@ -700,7 +701,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"status": "queued"}, HTTPStatus.ACCEPTED)
 
-    def _change_incident_action(self, body: dict[str, object]) -> None:
+    def _change_incident_action(self, body: IncidentActionBody) -> None:
         host = body["host"]
         condition_key = body["conditionKey"]
         action = body["action"]
@@ -720,12 +721,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             else None
         )
         if rejected_field is not None:
-            self._send_error(
-                "invalid incident action settings",
-                HTTPStatus.BAD_REQUEST,
-                code="INVALID_SETTINGS",
-                field=rejected_field,
-            )
+            self._refuse_settings("invalid incident action settings", rejected_field)
             return
         if not self._incident_generation_matches(
             host,
@@ -756,7 +752,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
         self._send_json(snapshot)
 
     def _incident_generation_matches(
-        self, host: str, condition_key: str, started_at: object, message: str
+        self, host: str, condition_key: str, started_at: str | None, message: str
     ) -> bool:
         """Clearing never races; acknowledging binds to one incident generation."""
         if started_at is None:
@@ -817,7 +813,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             else {"mode": "off", "currentVersion": __version__}
         )
 
-    def _apply_update(self, _body: dict[str, object]) -> None:
+    def _apply_update(self, _body: EmptyBody) -> None:
         updates = self.monitor_server.updates
         accepted, message = (
             updates.apply() if updates is not None else (False, "self-update is off")
@@ -827,7 +823,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"status": "updating"}, HTTPStatus.ACCEPTED)
 
-    def _restart_service(self, _body: dict[str, object]) -> None:
+    def _restart_service(self, _body: EmptyBody) -> None:
         restart = self.monitor_server.restart
         if restart is None:
             self._send_error(
@@ -859,15 +855,15 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self._write_body(payload)
 
-    def _change_host_group(self, body: dict[str, object]) -> None:
+    def _refuse_settings(self, message: str, field: str) -> None:
+        self._send_error(
+            message, HTTPStatus.BAD_REQUEST, code="INVALID_SETTINGS", field=field
+        )
+
+    def _change_host_group(self, body: HostGroupBody) -> None:
         host, group = body["host"], body["group"]
         if not is_valid_host_group(group, required=False):
-            self._send_error(
-                "invalid host group settings",
-                HTTPStatus.BAD_REQUEST,
-                code="INVALID_SETTINGS",
-                field="group",
-            )
+            self._refuse_settings("invalid host group settings", "group")
             return
         snapshot = self._write_configuration(
             lambda inventory: inventory.update_host_group(host, group)
@@ -875,15 +871,10 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
         if snapshot is not None:
             self._send_json(snapshot)
 
-    def _change_maintenance(self, body: dict[str, object]) -> None:
+    def _change_maintenance(self, body: MaintenanceBody) -> None:
         host, duration, reason = body["host"], body["durationSeconds"], body["reason"]
         if not is_valid_maintenance_reason(reason, required=duration != 0):
-            self._send_error(
-                "invalid maintenance settings",
-                HTTPStatus.BAD_REQUEST,
-                code="INVALID_SETTINGS",
-                field="reason",
-            )
+            self._refuse_settings("invalid maintenance settings", "reason")
             return
         snapshot = self._write_configuration(
             lambda inventory: inventory.update_maintenance(host, duration, reason)
@@ -891,7 +882,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
         if snapshot is not None:
             self._send_json(snapshot)
 
-    def _change_collector_settings(self, body: dict[str, object]) -> None:
+    def _change_collector_settings(self, body: CollectorBody) -> None:
         # The manifest checked types and per-field bounds; the controller
         # applies the probe-timeout-vs-connect-timeout rule to the merged
         # effective configuration, which is the one refusal left to map.
@@ -921,7 +912,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             }
         )
 
-    def _change_inventory(self, body: dict[str, object]) -> None:
+    def _change_inventory(self, body: HostBody) -> None:
         action, host = body["action"], body["host"]
         snapshot = self._write_configuration(
             lambda inventory: inventory.change(action, host)
@@ -952,14 +943,17 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
         """Enforce the reader tier; every manifested R route must call this."""
         if self._is_dashboard_read_request():
             return True
+        self._refuse_foreign_request()
+        return False
+
+    def _refuse_foreign_request(self) -> None:
         self._send_error(
             "same-origin dashboard request required",
             HTTPStatus.FORBIDDEN,
             code="UNTRUSTED_ORIGIN",
         )
-        return False
 
-    def _parse_query(self, path: str, query: str) -> dict[str, object] | None:
+    def _parse_query(self, path: str, query: str) -> JsonObject | None:
         """Validate a GET query against the manifest; None means responded."""
         try:
             return parse_query(QUERY_SCHEMAS[path], query)
@@ -969,17 +963,18 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             )
             return None
 
+    def _send_unknown_host(self) -> None:
+        self._send_error(
+            "unknown monitoring target", HTTPStatus.NOT_FOUND, code="UNKNOWN_HOST"
+        )
+
     def _send_history(self, query: str) -> None:
         values = self._parse_query("/api/history", query)
         if values is None:
             return
         history = self.monitor_server.state.history(values["host"], values["limit"])
         if history is None:
-            self._send_error(
-                "unknown monitoring target",
-                HTTPStatus.NOT_FOUND,
-                code="UNKNOWN_HOST",
-            )
+            self._send_unknown_host()
             return
         self._send_json(history)
 
@@ -1009,9 +1004,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
                 values["hours"], values.get("host")
             )
         except KeyError:
-            self._send_error(
-                "unknown monitoring target", HTTPStatus.NOT_FOUND, code="UNKNOWN_HOST"
-            )
+            self._send_unknown_host()
             return
         self._send_report(report)
 
@@ -1033,13 +1026,12 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
         state = self.monitor_server.state
         snapshot = state.snapshot_view()
         thresholds = snapshot["thresholds"]
-        assert isinstance(thresholds, dict)
         result = match_capacity(
-            snapshot["servers"],  # type: ignore[arg-type]
-            state.incidents(1)["active"],  # type: ignore[arg-type]
+            snapshot["servers"],
+            state.incidents(1)["active"],
             CapacityRequest(values["gpus"], values["min_vram_gib"], values["model"]),
-            busy_pct=float(thresholds["gpu_busy_pct"]),
-            temperature_c=float(thresholds["gpu_temperature_warning_c"]),
+            busy_pct=thresholds["gpu_busy_pct"],
+            temperature_c=thresholds["gpu_temperature_warning_c"],
         )
         result["generatedAt"] = snapshot["generatedAt"]
         result["lastPollCompletedAt"] = snapshot["lastPollCompletedAt"]
@@ -1071,11 +1063,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
             return
         bundle = self.monitor_server.state.diagnostic_bundle(values["host"])
         if bundle is None:
-            self._send_error(
-                "unknown monitoring target",
-                HTTPStatus.NOT_FOUND,
-                code="UNKNOWN_HOST",
-            )
+            self._send_unknown_host()
             return
         self._send_json(bundle)
 
@@ -1212,7 +1200,7 @@ class MonitorRequestHandler(BaseHTTPRequestHandler):
                     # observe stream liveness and reconnect when it stalls.
                     self.wfile.write(_SSE_HEARTBEAT_FRAME)
                 else:
-                    version = int(snapshot["version"])
+                    version = snapshot["version"]
                     self.wfile.write(server.snapshot_frame(snapshot))
                 self.wfile.flush()
                 heartbeat_at = time.monotonic() + _SSE_HEARTBEAT_SECONDS
@@ -1262,4 +1250,16 @@ _PLAIN_READS: dict[str, Callable[[MonitorRequestHandler], None]] = {
     "/api/update": MonitorRequestHandler._send_update_status,
     "/api/meta": MonitorRequestHandler._send_meta,
     "/metrics": MonitorRequestHandler._send_openmetrics,
+}
+# The body types match WRITE_SCHEMAS (tests/test_api_bodies.py).
+WRITE_HANDLERS: dict[str, Callable[[MonitorRequestHandler, Any], None]] = {
+    "/api/settings/hosts": MonitorRequestHandler._change_inventory,
+    "/api/settings/collector": MonitorRequestHandler._change_collector_settings,
+    "/api/settings/maintenance": MonitorRequestHandler._change_maintenance,
+    "/api/settings/host-group": MonitorRequestHandler._change_host_group,
+    "/api/settings/incident-action": MonitorRequestHandler._change_incident_action,
+    "/api/probe": MonitorRequestHandler._request_probe,
+    "/api/notifications/test": MonitorRequestHandler._test_notifications,
+    "/api/service/restart": MonitorRequestHandler._restart_service,
+    "/api/update/apply": MonitorRequestHandler._apply_update,
 }

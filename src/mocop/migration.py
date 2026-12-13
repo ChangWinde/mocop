@@ -14,6 +14,7 @@ from .config_loader import (
 )
 from .config_values import ConfigError
 from .lifecycle import LifecycleError
+from .models import JsonObject
 from .privatefiles import write_private_file
 
 
@@ -52,7 +53,7 @@ def _private_target_directory(path: Path) -> None:
         )
 
 
-def _source_data(path: Path) -> tuple[dict[str, object], MonitorConfig]:
+def _source_data(path: Path) -> tuple[JsonObject, MonitorConfig]:
     try:
         raw, config = load_private_config_document(path)
     except (ConfigError, OSError, UnicodeError) as exc:

@@ -80,6 +80,7 @@ CORE_MODULE_LINE_BUDGETS = {
     "src/mocop/web_json.py": 30,
     "src/mocop/api_manifest.py": 285,
     "src/mocop/api_describe.py": 100,
+    "src/mocop/api_bodies.py": 60,
     "src/mocop/api_schema.py": 275,
     "src/mocop/probe.py": 970,
     "src/mocop/probe_process.py": 245,

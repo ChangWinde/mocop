@@ -111,7 +111,7 @@ def _parse_nvidia_smi_row(row: list[str], row_number: int) -> GpuMetrics:
     )
 
 
-def _csv_rows(payload: str):
+def _csv_rows(payload: str) -> Iterator[list[str]]:
     """Yield CSV rows while mapping csv-module errors to protocol errors.
 
     A NUL byte or an oversized field raises ``csv.Error``, which is not a

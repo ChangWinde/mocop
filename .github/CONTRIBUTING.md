@@ -19,6 +19,7 @@ uvx --from coverage==7.15.4 coverage report --fail-under=85
 python3 -m compileall -q src/mocop tests
 uvx --from ruff==0.12.11 ruff check .
 uvx --from ruff==0.12.11 ruff format --check .
+uvx --from mypy==1.13.0 mypy
 for script in src/mocop/static/*.js; do node --check "$script"; done
 for test in tests/*_test.mjs; do node "$test"; done
 node --experimental-websocket tests/browser_smoke.mjs

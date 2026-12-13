@@ -112,8 +112,8 @@ def reconcile_restored_processes(
             continue
         transitions.append(close_restored_start(event, close_at))
     for process_key, process in sorted(current.items()):
-        event = open_events.get(process_key)
-        if event is not None and transition_matches_process(event, process):
+        restored = open_events.get(process_key)
+        if restored is not None and transition_matches_process(restored, process):
             continue
         transitions.append(
             process_transition(observed_at, gpu_id, gpu_index, "started", process)

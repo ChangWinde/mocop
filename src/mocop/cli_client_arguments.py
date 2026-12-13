@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def add_client_commands(
-    commands: argparse._SubParsersAction,  # type: ignore[type-arg]
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
     *,
     json_flag: Callable[[argparse.ArgumentParser], None],
 ) -> None:

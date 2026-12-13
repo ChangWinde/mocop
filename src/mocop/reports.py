@@ -73,7 +73,11 @@ def _day_of(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).date().isoformat()
 
 
-def _split_by_day(owner: str | None, merged: Sequence[Interval], days) -> None:
+def _split_by_day(
+    owner: str | None,
+    merged: Sequence[Interval],
+    days: dict[str, dict[str | None, float]],
+) -> None:
     for interval in merged:
         cursor = interval.start
         while cursor < interval.end:

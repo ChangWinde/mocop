@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Any, Literal
 
 ProbeStatus = Literal["online", "unreachable", "error"]
 WorkloadKind = Literal["process", "slurm", "kubernetes", "docker", "podman"]
+
+# A JSON object Mocop built itself or has validated; docs/API.md lists its
+# keys. Input that is still unchecked stays ``dict[str, object]``, so a type
+# checker insists on looking before using a value.
+JsonObject = dict[str, Any]
 
 # Every string the probe or collector places in a result's ``message``. The
 # strings are stable and free of remote detail, so automation branches on

@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .models import JsonObject
+
 # Units by condition category: ratios are percentages, GPU temperature is
 # degrees Celsius, and counters (GPU inventory, ECC errors) carry no unit.
 _CATEGORY_UNITS = {
@@ -108,9 +110,9 @@ def _filesystem_headroom_evidence(
 
 
 def diagnose_condition(
-    condition: dict[str, object],
-    server: dict[str, object] | None,
-) -> dict[str, object]:
+    condition: JsonObject,
+    server: JsonObject | None,
+) -> JsonObject:
     """Build bounded, deterministic diagnosis context from one active condition."""
     category = str(condition.get("category") or "unknown")
     resource = str(condition.get("resource") or "resource")

@@ -50,8 +50,8 @@ def brief_from_state(state: StateStore, window_hours: int) -> dict[str, object]:
     thresholds = snapshot["thresholds"]
     assert isinstance(thresholds, dict)
     capacity = match_capacity(
-        snapshot["servers"],  # type: ignore[arg-type]
-        incidents["active"],  # type: ignore[arg-type]
+        snapshot["servers"],
+        incidents["active"],
         CapacityRequest(1, 0, ANY_MODEL),
         busy_pct=float(thresholds["gpu_busy_pct"]),
         temperature_c=float(thresholds["gpu_temperature_warning_c"]),

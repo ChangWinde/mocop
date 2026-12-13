@@ -11,10 +11,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import parse_qs
 
 from .config import is_safe_alias
 from .config_values import has_only_visible_characters, is_integer
+from .models import JsonObject
 
 
 class QueryError(ValueError):
@@ -68,7 +70,7 @@ class QuerySchema:
         }
 
 
-def parse_query(schema: QuerySchema, query: str) -> dict[str, object]:
+def parse_query(schema: QuerySchema, query: str) -> JsonObject:
     """Validate a raw query string against ``schema``.
 
     Unknown names, then every cardinality and string-shape problem (route
@@ -174,7 +176,7 @@ class BodyField:
             return is_integer(value)
         return is_integer(value) or isinstance(value, float)
 
-    def accepts(self, value: object) -> bool:
+    def accepts(self, value: Any) -> bool:
         """Value-level check for a well-typed value."""
         if value is None:
             return True
@@ -222,7 +224,7 @@ class BodySchema:
         return bool(supplied) and supplied <= set(self.fields)
 
 
-def validate_body(schema: BodySchema, payload: object) -> dict[str, object]:
+def validate_body(schema: BodySchema, payload: object) -> JsonObject:
     """Check a parsed JSON body against ``schema`` and return it as a dict.
 
     Anything but an object, a key set the schema does not accept, or a field

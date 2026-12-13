@@ -12,6 +12,8 @@ import math
 from dataclasses import dataclass
 from struct import Struct
 
+from .models import JsonObject
+
 HOST_HISTORY_VALUES = Struct("<12d")
 GPU_HISTORY_VALUES = Struct("<i5d")
 
@@ -57,7 +59,7 @@ class HostHistoryPoint:
         )
 
     @classmethod
-    def from_dict(cls, point: dict[str, object]) -> HostHistoryPoint:
+    def from_dict(cls, point: JsonObject) -> HostHistoryPoint:
         return cls.create(
             observed_at=str(point["observedAt"]),
             cpu_usage_pct=optional_float(point.get("cpuUsagePct")),
@@ -135,7 +137,7 @@ class GpuHistoryPoint:
         )
 
     @classmethod
-    def from_dict(cls, point: dict[str, object]) -> GpuHistoryPoint:
+    def from_dict(cls, point: JsonObject) -> GpuHistoryPoint:
         return cls.create(
             observed_at=str(point["observedAt"]),
             index=int(point["index"]),
@@ -185,7 +187,7 @@ class GpuProcessTransition:
     first_seen_at: str | None = None
 
     @classmethod
-    def from_dict(cls, event: dict[str, object]) -> GpuProcessTransition:
+    def from_dict(cls, event: JsonObject) -> GpuProcessTransition:
         workload = event.get("workload")
         first_seen_at = event.get("firstSeenAt")
         return cls(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from typing import Any
 
 from .incident_types import IncidentCondition, IncidentEvent
 from .persistence_transitions import _is_optional_finite_number
@@ -56,7 +57,8 @@ def prune_incidents(
     )
 
 
-def event_from_row(row: tuple[object, ...]) -> IncidentEvent | None:
+def event_from_row(row: tuple[Any, ...]) -> IncidentEvent | None:
+    """Rebuild one stored transition; ``None`` for a row it cannot trust."""
     (
         event_id,
         host,

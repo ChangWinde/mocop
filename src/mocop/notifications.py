@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .config import WebhookConfig
 from .incident_types import IncidentCondition, IncidentEvent
-from .models import utc_now
+from .models import JsonObject, utc_now
 from .webhook_transport import (
     AddressResolver,
     BoundedResolver,
@@ -49,7 +49,7 @@ class IncidentNotificationSink(Protocol):
     def publish(
         self,
         events: tuple[IncidentEvent, ...],
-        correlations: Sequence[dict[str, object]],
+        correlations: Sequence[JsonObject],
     ) -> None: ...
 
     def set_actionable_check(self, check: ActionableCheck | None) -> None: ...
@@ -65,7 +65,7 @@ class DisabledNotificationSink:
     def publish(
         self,
         events: tuple[IncidentEvent, ...],
-        correlations: Sequence[dict[str, object]],
+        correlations: Sequence[JsonObject],
     ) -> None:
         del events, correlations
 
@@ -376,7 +376,7 @@ class WebhookNotificationSink:
     def publish(
         self,
         events: tuple[IncidentEvent, ...],
-        correlations: Sequence[dict[str, object]],
+        correlations: Sequence[JsonObject],
     ) -> None:
         for event in events:
             correlation = next(
@@ -392,7 +392,7 @@ class WebhookNotificationSink:
                 worker.publish(envelope)
 
     def status(self) -> dict[str, object]:
-        endpoints = [worker.status() for worker in self._workers]
+        endpoints: list[JsonObject] = [worker.status() for worker in self._workers]
         return {
             "enabled": bool(endpoints),
             "healthy": all(bool(endpoint["healthy"]) for endpoint in endpoints),

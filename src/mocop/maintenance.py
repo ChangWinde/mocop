@@ -50,7 +50,10 @@ class MaintenanceWindowConfig:
         assert self.start_minutes is not None
         assert self.duration_minutes is not None
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        days_back = 0 if self.daily else (now.weekday() - self.weekday) % 7  # type: ignore[operator]
+        days_back = 0
+        if not self.daily:
+            assert self.weekday is not None
+            days_back = (now.weekday() - self.weekday) % 7
         start = (
             midnight - timedelta(days=days_back) + timedelta(minutes=self.start_minutes)
         )

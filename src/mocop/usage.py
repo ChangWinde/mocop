@@ -77,23 +77,23 @@ def _classify(
         segment_idle.append(classification)
     sampled_prefix = [0.0]
     idle_prefix = [0.0]
-    for start, end, idle in zip(
+    for segment_start, segment_end, is_idle in zip(
         segment_starts, segment_ends, segment_idle, strict=True
     ):
-        duration = end - start
+        duration = segment_end - segment_start
         sampled_prefix.append(sampled_prefix[-1] + duration)
-        idle_prefix.append(idle_prefix[-1] + (duration if idle else 0.0))
+        idle_prefix.append(idle_prefix[-1] + (duration if is_idle else 0.0))
     for interval in intervals:
-        start = bisect_right(segment_ends, interval.start)
+        first = bisect_right(segment_ends, interval.start)
         end = bisect_left(segment_starts, interval.end)
-        if start >= end:
+        if first >= end:
             continue
-        sampled = sampled_prefix[end] - sampled_prefix[start]
-        idle = idle_prefix[end] - idle_prefix[start]
-        left_trim = max(0.0, interval.start - segment_starts[start])
+        sampled = sampled_prefix[end] - sampled_prefix[first]
+        idle = idle_prefix[end] - idle_prefix[first]
+        left_trim = max(0.0, interval.start - segment_starts[first])
         right_trim = max(0.0, segment_ends[end - 1] - interval.end)
         sampled -= left_trim + right_trim
-        if segment_idle[start]:
+        if segment_idle[first]:
             idle -= left_trim
         if segment_idle[end - 1]:
             idle -= right_trim
