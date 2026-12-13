@@ -494,7 +494,7 @@ Timestamp disambiguation (frequently confused):
 | `nextRetryAt` | timestamp \| null | Backoff deadline while failing. |
 | `stale` | bool | **Exactly:** `status` is not `online` **and** `lastSuccessAt` is not null — the shown resources are last-known data. |
 | `consecutiveFailures` | int | Failed probes since the last success. |
-| `transportRetried` | bool | The most recent probe retried once over a fresh connection after a stale multiplexed SSH transport. |
+| `transportRetried` | bool | The most recent probe retried once over a fresh connection, after a stale multiplexed SSH transport or a connection closed before the key exchange. |
 | `system` | object \| null | Last-known system metrics (snake_case; see below). |
 | `gpus` | array | Last-known GPU metrics (snake_case; see below). |
 | `maintenance` | object \| null | Active window as `{until, reason}` (+ `recurring: true` and `cadence: "weekly"|"daily"` for recurring windows), else `null`. |
@@ -996,7 +996,7 @@ Liveness. Tier P. Always `200` while the process serves requests.
 {"status": "ok", "ready": true, "transportRetries": 4}
 ```
 
-`transportRetries` counts stale-SSH-transport retries since process start.
+`transportRetries` counts probes retried over a fresh SSH connection since process start.
 
 ### GET /readyz
 

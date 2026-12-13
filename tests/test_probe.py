@@ -1680,6 +1680,32 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(retryable("user@host: Permission denied (publickey)"))
         self.assertFalse(retryable("Host key verification failed."))
 
+    def test_connection_closed_before_key_exchange_is_retried(self) -> None:
+        # The server dropped the connection before authentication, so nothing
+        # ran remotely. One such drop opened a 30-second connectivity alert.
+        from mocop.ssh_failures import is_retryable_ssh_transport_failure as retryable
+
+        closed = "kex_exchange_identification: Connection closed by remote host"
+        for stderr in (
+            closed,
+            "kex_exchange_identification: read: Connection reset by peer",
+            "ssh_exchange_identification: Connection closed by remote host",
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertTrue(retryable(stderr))
+        # A jump host or an unreachable target also ends the key exchange; the
+        # cause stays the same a moment later. A silent banner has already
+        # used up the connect timeout.
+        for stderr in (
+            f"channel 0: open failed: connect failed: No route to host\n{closed}",
+            f"stdio forwarding request failed\n{closed}",
+            f"ssh: connect to host jump port 22: Connection refused\n{closed}",
+            f"ssh: Could not resolve hostname jump: Name or service not known\n{closed}",
+            "Connection timed out during banner exchange",
+        ):
+            with self.subTest(stderr=stderr.splitlines()[0]):
+                self.assertFalse(retryable(stderr))
+
     def test_probe_stdin_deadline_early_exit(self) -> None:
         result = _run_bounded_process(
             [

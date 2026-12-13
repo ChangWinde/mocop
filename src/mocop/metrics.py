@@ -360,7 +360,7 @@ _HOST_GAUGES = (
     ),
     _Gauge(
         "mocop_host_probe_transport_retried",
-        "Whether the most recent probe retried a stale SSH transport.",
+        "Whether the most recent probe retried over a fresh SSH connection.",
         _flag("transportRetried"),
     ),
 )
