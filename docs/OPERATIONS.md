@@ -15,7 +15,7 @@ With default XDG paths, Mocop uses:
 | Bearer capability | `~/.config/mocop/access-token` | No |
 | Optional webhook environment | `~/.config/mocop/environment` | No |
 | Generated unit | `~/.config/systemd/user/mocop.service` | Yes |
-| SQLite history | `~/.local/state/mocop/history.sqlite3` | No |
+| SQLite history | `~/.local/state/mocop/history.sqlite3` (`~/.config/mocop/history.sqlite3` for the service on systemd releases that keep user state there) | No |
 | Browser preferences/background | browser `localStorage` / `IndexedDB` | No |
 | Logs | user journal | No |
 | SSH config, keys, known hosts, agent, sockets | operator-managed OpenSSH paths | Never |
@@ -152,6 +152,21 @@ A repeated GPU timestamp replaces the retained raw row and its hourly contributi
 in one transaction. Busy counts retain the threshold used when that contribution
 was written. Expired samples cannot reenter the rollups: the database remembers
 the furthest raw-retention cutoff even after a restart or clock rollback.
+If the clock jumps forward by more than `retention_hours` and is then corrected,
+that cutoff lies in the future and every new GPU sample is refused. Host history
+and incidents continue. `persistence.lastError` reports `GPU history is paused
+until <cutoff>: its retention cutoff is ahead of the clock` until then, also
+after a restart. To resume at once, correct the clock, stop the service, back up
+the [history database](#installed-state-and-ownership), delete the stored
+cutoff, and start the service, which stores `now - retention_hours` again:
+
+```bash
+systemctl --user stop mocop
+python3 -c 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute("DELETE FROM gpu_retention"); db.commit()' ~/.local/state/mocop/history.sqlite3
+systemctl --user start mocop
+```
+
+Samples stored with future timestamps stay until the retention expires them.
 Rejected GPU writes increase `droppedWrites`; a queue item with several expired
 points counts as one lost write. Accepted points in that item still commit.
 Older aggregate contributions remain unchanged, including when their legacy raw

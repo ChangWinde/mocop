@@ -721,6 +721,86 @@ class PersistenceRegressionTests(unittest.TestCase):
         self.assertEqual(self.hourly(), expected)
         self.assertEqual(store.load(20, 20).gpu_history[("gpu-01", "GPU-1")], (point,))
 
+    def test_sequenced_process_events_return_to_the_released_layout(self) -> None:
+        # A development build added a leading sequence column; released writers
+        # insert by position, so the upgrade must restore nine columns and
+        # keep the rows.
+        observed_at = utc_text(self.now)
+        row = ("gpu-01", "GPU-1", 0, observed_at, "started", 42, "train", 1.0, None)
+        self.store().close()
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            columns = [
+                item[1]
+                for item in connection.execute("PRAGMA table_info(process_events)")
+            ]
+            connection.execute("DROP TABLE process_events")
+            connection.execute(
+                "CREATE TABLE process_events (sequence INTEGER PRIMARY KEY, "
+                + ", ".join(columns)
+                + ")"
+            )
+            connection.execute(
+                "INSERT INTO process_events VALUES (7, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row
+            )
+        self.store().close()
+        with closing(sqlite3.connect(self.path)) as connection:
+            upgraded = [
+                item[1]
+                for item in connection.execute("PRAGMA table_info(process_events)")
+            ]
+            rows = connection.execute("SELECT * FROM process_events").fetchall()
+        self.assertEqual(upgraded, columns)
+        self.assertEqual(rows, [row])
+
+    def test_cutoff_ahead_of_the_clock_is_reported_until_it_is_reset(self) -> None:
+        # A clock that jumped forward past the retention leaves the durable GPU
+        # cutoff in the future, so every sample is refused after the clock is
+        # corrected. Status must say so, also between GPU writes and after a
+        # restart, and the documented reset must end it.
+        jumped = self.now + timedelta(days=2)
+        cutoff = utc_text(jumped - timedelta(hours=1))
+        with mock.patch("mocop.persistence.datetime") as clock:
+            clock.now.return_value = jumped
+            store = self.store()
+            store.record_gpu_telemetry("gpu-01", (gpu_point(utc_text(jumped), 50),), ())
+            self.assertTrue(store.flush())
+            store.close()
+
+        paused = (
+            f"GPU history is paused until {cutoff}: "
+            "its retention cutoff is ahead of the clock"
+        )
+        sample = gpu_point(utc_text(self.now), 90)
+        store = self.store()
+        self.assertEqual(store.status()["lastError"], paused)
+        store.record_gpu_telemetry("gpu-01", (sample,), ())
+        self.assertFalse(store.flush())
+        store.record_history("gpu-01", history_point(utc_text(self.now), 10))
+        self.assertTrue(store.flush())
+        status = store.status()
+        self.assertEqual((status["healthy"], status["lastError"]), (False, paused))
+        self.assertEqual(status["droppedWrites"], 1)
+        store.close()
+
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.execute("DELETE FROM gpu_retention")
+        store = self.store()
+        self.assertIsNone(store.status()["lastError"])
+        store.record_gpu_telemetry("gpu-01", (sample,), ())
+        self.assertTrue(store.flush())
+        self.assertIn(sample, store.load(20, 20).gpu_history[("gpu-01", "GPU-1")])
+
+    def test_small_clock_corrections_are_not_reported(self) -> None:
+        # Within the retention the cutoff only shortens the window; samples
+        # are still accepted, so nothing is paused.
+        with mock.patch("mocop.persistence.datetime") as clock:
+            clock.now.return_value = self.now + timedelta(minutes=30)
+            self.store().close()
+        store = self.store()
+        store.record_gpu_telemetry("gpu-01", (gpu_point(utc_text(self.now), 90),), ())
+        self.assertTrue(store.flush())
+        self.assertIsNone(store.status()["lastError"])
+
     def test_unavailable_rollups_stay_reported_after_other_writes(self) -> None:
         # The startup reason lasts for the process: a later successful history
         # write must not report the store healthy while GPU samples are still
