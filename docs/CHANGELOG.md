@@ -65,6 +65,10 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- Topology discovery keeps a jump host out of the monitored hosts after every
+  host behind it was excluded. Only the remaining hosts were asked for their
+  routes, so the jump host became an ordinary target and raised connectivity
+  alerts.
 - `mocop deploy` keeps the overrides of a group whose name is padded in
   `host_groups`, and a dashboard edit keeps the overrides of a host whose
   alias is padded in `hosts`. The loader strips both; the cleanup compared

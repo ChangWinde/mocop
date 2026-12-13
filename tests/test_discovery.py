@@ -184,6 +184,40 @@ class DiscoveryTests(unittest.TestCase):
         )
         self.assertIsNotNone(snapshot.topology)
 
+    def test_a_jump_host_of_excluded_hosts_stays_infrastructure(self) -> None:
+        # Excluding every host behind a jump host made the jump host itself an
+        # ordinary target. Excluded hosts still connect through it; their own
+        # unresolved routes and code hosts behind a target do not count.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        ssh_config = Path(directory.name) / "config"
+        ssh_config.write_text(
+            "Host bastion gpu-01 gpu-02 gpu-03 github.com\n", encoding="utf-8"
+        )
+        resolver = _RouteResolver(
+            {
+                "bastion": SshRoute("direct"),
+                "gpu-01": SshRoute("proxyjump", ("bastion",)),
+                "gpu-02": None,
+                "gpu-03": SshRoute("direct"),
+                "github.com": SshRoute("proxyjump", ("gpu-03",)),
+            }
+        )
+        config = replace(
+            self._config(ssh_config),
+            exclude_hosts=frozenset({"gpu-01", "gpu-02", "not-in-ssh-config"}),
+            ssh_discovery=SshDiscoveryConfig(mode="topology"),
+        )
+
+        snapshot = OpenSshConfigHostSource(SshTopologyPlanner(resolver)).discovery(
+            config
+        )
+
+        self.assertEqual(snapshot.hosts, ("gpu-03",))
+        self.assertEqual(snapshot.eligible_aliases, ("gpu-03",))
+        self.assertEqual(snapshot.infrastructure_hosts, ("bastion",))
+        self.assertEqual(snapshot.warnings, ())
+
     def test_explicit_inventory_and_groups_override_topology_inference(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

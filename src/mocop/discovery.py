@@ -185,8 +185,20 @@ class OpenSshConfigHostSource:
                 sorted(set(eligible) | (set(config.hosts) - config.exclude_hosts))
             )
             resolution = self._planner.resolve(aliases, targets, config)
-            route_map = resolution.route_map()
-            infrastructure = {hop for route in route_map.values() for hop in route.hops}
+            # An excluded host still connects through its jump hosts, so they
+            # stay infrastructure. Nothing else about its route matters here,
+            # so its failures and warnings are dropped.
+            excluded = tuple(
+                alias
+                for alias in aliases
+                if alias in config.exclude_hosts and not is_code_host_alias(alias)
+            )
+            excluded_resolution = self._planner.resolve(aliases, excluded, config)
+            infrastructure = {
+                hop
+                for _alias, route in resolution.routes + excluded_resolution.routes
+                for hop in route.hops
+            }
             failed = set(resolution.failures)
             auto_hosts = set(eligible) - infrastructure - failed
             explicit_hosts = set(config.hosts) - config.exclude_hosts

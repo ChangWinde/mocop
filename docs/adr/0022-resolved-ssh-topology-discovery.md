@@ -83,6 +83,11 @@ overrides that inference. An automatically admitted target that cannot be resolv
 is omitted. Explicit hosts remain active so discovery failure cannot silently
 remove operator-authorized monitoring.
 
+> **Update (2026-12-13):** aliases in `exclude_hosts` also name their proxy hops.
+> Excluding every target behind a jump host used to turn the jump host itself
+> into an automatically admitted target. Failures to resolve an excluded alias
+> are ignored.
+
 The closest resolved proxy alias becomes the inferred group. Direct targets that
 share a numbered alias prefix fall back to that prefix only when at least two targets
 match. Explicit `host_groups` override inferred values and may predeclare safe aliases
