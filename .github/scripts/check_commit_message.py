@@ -55,6 +55,10 @@ HISTORICAL_EXEMPTIONS = {
         "pushed directly to master on 2026-08-26 with the unlisted 'feat' "
         "operation before the branch ruleset required pull requests"
     ),
+    "8f849bf11eb4e21113c5292637c60b6727a231ca": (
+        "squash merge of pull request 72 appended ' (#72)' and reached 76 "
+        "characters before CI counted that suffix"
+    ),
 }
 
 
