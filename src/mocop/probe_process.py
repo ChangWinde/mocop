@@ -11,6 +11,7 @@ import time
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import IO
 
 _PROCESS_IO_CHUNK_BYTES = 65_536
 
@@ -99,14 +100,13 @@ def _run_bounded_process(
     timeout_seconds: float,
     max_output_bytes: int,
     environment: dict[str, str],
-    cancel_event: threading.Event | None = None,
     process_registry: _ActiveProcessRegistry | None = None,
 ) -> _BoundedProcessResult:
     """Bound script delivery, output collection and exit by one deadline."""
-    if cancel_event is not None and cancel_event.is_set():
+    if process_registry is not None and process_registry.cancelled.is_set():
         raise _ProcessCancelled
+    script = input_text.encode("utf-8")
     deadline = time.monotonic() + timeout_seconds
-    pending_input = memoryview(input_text.encode("utf-8"))
     process = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -116,125 +116,124 @@ def _run_bounded_process(
         start_new_session=True,
         bufsize=0,
     )
-    stdin = process.stdin
-    stdout = process.stdout
-    stderr = process.stderr
-    registered = process_registry.register(process) if process_registry else False
-
+    exchange = _PipeExchange(process, script, max_output_bytes)
     try:
-        if process_registry is not None and not registered:
+        if process_registry is not None and not process_registry.register(process):
             raise _ProcessCancelled
-        if stdin is None or stdout is None or stderr is None:
-            raise RuntimeError("SSH process pipes were not created")
-        output = {"stdout": bytearray(), "stderr": bytearray()}
-        total_bytes = 0
-        selector = selectors.DefaultSelector()
+        returncode = None
         try:
-            selector.register(stdout, selectors.EVENT_READ, "stdout")
-            selector.register(stderr, selectors.EVENT_READ, "stderr")
-            stream_keys = 2
-            if pending_input:
-                os.set_blocking(stdin.fileno(), False)
-                selector.register(stdin, selectors.EVENT_WRITE, "stdin")
-                stream_keys += 1
-            else:
-                stdin.close()
-            if process_registry is not None:
-                # Leave the wake-up byte unread for concurrent probes.
-                selector.register(
-                    process_registry.cancel_wakeup, selectors.EVENT_READ, "cancel"
-                )
-            while stream_keys:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise _ProcessCancelled
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(
-                        command,
-                        timeout_seconds,
-                        output=bytes(output["stdout"]),
-                        stderr=bytes(output["stderr"]),
-                    )
-                wait_seconds = (
-                    remaining if process_registry is not None else min(remaining, 0.25)
-                )
-                events = selector.select(wait_seconds)
-                for key, _mask in events:
-                    if key.data == "cancel":
-                        # The wake-up byte stays unread so concurrent probes
-                        # sharing the registry observe the same level trigger.
-                        raise _ProcessCancelled
-                    if key.data == "stdin":
-                        try:
-                            written = os.write(
-                                stdin.fileno(), pending_input[:_PROCESS_IO_CHUNK_BYTES]
-                            )
-                            pending_input = pending_input[written:]
-                        except BlockingIOError:
-                            continue
-                        except BrokenPipeError:
-                            # Preserve the child's exit status and stderr.
-                            pending_input = pending_input[:0]
-                        if not pending_input:
-                            selector.unregister(stdin)
-                            stdin.close()
-                            stream_keys -= 1
-                        continue
-                    chunk = os.read(key.fileobj.fileno(), _PROCESS_IO_CHUNK_BYTES)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        key.fileobj.close()
-                        stream_keys -= 1
-                        continue
-                    total_bytes += len(chunk)
-                    if total_bytes > max_output_bytes:
-                        raise _ProcessOutputLimitExceeded
-                    output[key.data].extend(chunk)
-        except (
-            subprocess.TimeoutExpired,
-            _ProcessOutputLimitExceeded,
-            _ProcessCancelled,
-        ):
-            _kill_process_group(process)
-            raise
+            if exchange.run(deadline, process_registry):
+                returncode = _exit_status(process, deadline)
         finally:
-            selector.close()
-
-        if cancel_event is not None and cancel_event.is_set():
+            if not exchange.finished:
+                # Also when the child itself has exited: a descendant that
+                # inherited the pipes keeps them open and must not outlive us.
+                _kill_process_group(process)
+        if process_registry is not None and process_registry.cancelled.is_set():
             raise _ProcessCancelled
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            returncode = process.poll()
-            if returncode is None:
-                raise subprocess.TimeoutExpired(
-                    command,
-                    timeout_seconds,
-                    output=bytes(output["stdout"]),
-                    stderr=bytes(output["stderr"]),
-                )
-        else:
-            try:
-                returncode = process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                raise subprocess.TimeoutExpired(
-                    command,
-                    timeout_seconds,
-                    output=bytes(output["stdout"]),
-                    stderr=bytes(output["stderr"]),
-                ) from None
+        if returncode is None:
+            raise subprocess.TimeoutExpired(
+                command,
+                timeout_seconds,
+                output=bytes(exchange.output["stdout"]),
+                stderr=bytes(exchange.output["stderr"]),
+            )
         return _BoundedProcessResult(
             returncode=returncode,
-            stdout=output["stdout"].decode("utf-8", errors="replace"),
-            stderr=output["stderr"].decode("utf-8", errors="replace"),
+            stdout=exchange.output["stdout"].decode("utf-8", errors="replace"),
+            stderr=exchange.output["stderr"].decode("utf-8", errors="replace"),
         )
     finally:
-        if process_registry is not None and registered:
+        if process_registry is not None:
             process_registry.unregister(process)
         if process.poll() is None:
             _kill_process_group(process)
         with suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=1)
-        for stream in (stdin, stdout, stderr):
-            if stream is not None:
-                with suppress(OSError):
-                    stream.close()
+        exchange.close()
+
+
+def _exit_status(process: subprocess.Popen[bytes], deadline: float) -> int | None:
+    """Wait for the exit within the deadline; ``None`` when it passes."""
+    try:
+        return process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return None
+
+
+class _PipeExchange:
+    """Feed a child's stdin and collect its output without blocking on either."""
+
+    def __init__(
+        self, process: subprocess.Popen[bytes], script: bytes, max_output_bytes: int
+    ) -> None:
+        assert process.stdin and process.stdout and process.stderr
+        self.output = {"stdout": bytearray(), "stderr": bytearray()}
+        self._stdin = process.stdin
+        self._stdout = process.stdout
+        self._stderr = process.stderr
+        self._pending = memoryview(script)
+        self._budget = max_output_bytes
+        self.finished = False
+
+    def run(self, deadline: float, registry: _ActiveProcessRegistry | None) -> bool:
+        """Exchange until every pipe closes; ``False`` when the deadline passes."""
+        with selectors.DefaultSelector() as selector:
+            for name, stream in (("stdout", self._stdout), ("stderr", self._stderr)):
+                selector.register(stream, selectors.EVENT_READ, (name, stream))
+            if self._pending:
+                os.set_blocking(self._stdin.fileno(), False)
+                selector.register(self._stdin, selectors.EVENT_WRITE)
+            else:
+                self._stdin.close()
+            open_pipes = len(selector.get_map())
+            if registry is not None:
+                # Level-triggered: the wake-up byte stays unread so concurrent
+                # probes sharing the registry all observe it.
+                selector.register(registry.cancel_wakeup, selectors.EVENT_READ)
+            while open_pipes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                for key, _mask in selector.select(remaining):
+                    if registry is not None and key.fd == registry.cancel_wakeup:
+                        raise _ProcessCancelled
+                    closed = (
+                        self._write_input()
+                        if key.data is None
+                        else self._read(*key.data)
+                    )
+                    if closed:
+                        selector.unregister(key.fileobj)
+                        open_pipes -= 1
+                        (self._stdin if key.data is None else key.data[1]).close()
+        self.finished = True
+        return True
+
+    def _write_input(self) -> bool:
+        """Send what the pipe accepts; ``True`` once nothing is left to send."""
+        try:
+            written = os.write(
+                self._stdin.fileno(), self._pending[:_PROCESS_IO_CHUNK_BYTES]
+            )
+        except BlockingIOError:
+            return False
+        except BrokenPipeError:
+            # The child stopped reading; its exit status and stderr say why.
+            return True
+        self._pending = self._pending[written:]
+        return not self._pending
+
+    def _read(self, name: str, stream: IO[bytes]) -> bool:
+        """Collect one chunk; ``True`` at the end of the stream."""
+        chunk = os.read(stream.fileno(), _PROCESS_IO_CHUNK_BYTES)
+        self._budget -= len(chunk)
+        if self._budget < 0:
+            raise _ProcessOutputLimitExceeded
+        self.output[name].extend(chunk)
+        return not chunk
+
+    def close(self) -> None:
+        for stream in (self._stdin, self._stdout, self._stderr):
+            with suppress(OSError):
+                stream.close()

@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import MonitorConfig, is_safe_alias
-from .config_loader import load_private_config_document, parse_config
+from .config_loader import (
+    load_private_config_document,
+    parse_config,
+    unused_group_overrides,
+)
 from .config_values import ConfigError
 from .lifecycle import LifecycleError
 from .privatefiles import write_private_file
@@ -58,15 +62,11 @@ def _source_data(path: Path) -> tuple[dict[str, object], MonitorConfig]:
     return raw, config
 
 
-def _pop_alias(
-    data: dict[str, object], field: str, alias: str, dropped: list[str]
-) -> object | None:
-    mapping = data.get(field)
-    if not isinstance(mapping, dict) or alias not in mapping:
-        return None
-    value = mapping.pop(alias)
-    dropped.append(f"{field}.{alias}")
-    return value
+def _drop_alias(container: object, label: str, alias: str, dropped: list[str]) -> None:
+    """Remove one alias from a per-host mapping and note that it was there."""
+    if isinstance(container, dict) and alias in container:
+        del container[alias]
+        dropped.append(f"{label}.{alias}")
 
 
 def _replace_topology_alias(
@@ -121,6 +121,90 @@ def _write_private_target(path: Path, data: dict[str, object]) -> None:
         raise LifecycleError("cannot write migrated configuration") from exc
 
 
+def _new_local_host(
+    old: str | None, current_hostname: str, requested: str | None, *, drop: bool
+) -> str | None:
+    """The migrated local target: requested, else this machine if one existed."""
+    if drop:
+        return None
+    if requested is not None:
+        alias = requested.strip()
+    elif old is not None:
+        alias = current_hostname.strip()
+    else:
+        return None
+    if not is_safe_alias(alias):
+        raise LifecycleError(f"invalid local host alias: {alias}")
+    return alias
+
+
+def _require_unused_alias(
+    alias: str | None, source: MonitorConfig, topology: object
+) -> None:
+    """Refuse a new local alias that already names another target."""
+    if alias is None:
+        return
+    renamed = alias != source.local_host
+    if renamed and alias in source.hosts:
+        raise LifecycleError(
+            f"new local host alias already identifies another target: {alias}"
+        )
+    if alias in source.exclude_hosts:
+        raise LifecycleError(f"new local host alias is excluded: {alias}")
+    # Only a rename can fold two topology nodes into one and self-link. When
+    # the source has no local_host there is no rename, so deploying onto a
+    # machine that is already a topology node (a jump host, for example)
+    # stays a valid migration.
+    if (
+        source.local_host is not None
+        and renamed
+        and _topology_contains(topology, alias)
+    ):
+        raise LifecycleError(
+            f"new local host alias already appears in the configured topology: {alias}"
+        )
+
+
+def _rebind_local_metadata(
+    data: dict[str, object], old: str, new: str | None, dropped: list[str]
+) -> None:
+    """Move the group and topology node to the new alias; drop the rest.
+
+    GPU counts, overrides, maintenance, and incident actions describe the old
+    machine, so they never follow the alias.
+    """
+    for field in ("expected_gpu_counts", "host_overrides", "maintenance_windows"):
+        _drop_alias(data.get(field), field, old, dropped)
+    incident_overrides = data.get("incident_overrides")
+    if isinstance(incident_overrides, dict):
+        _drop_alias(
+            incident_overrides.get("hosts"), "incident_overrides.hosts", old, dropped
+        )
+    actions = data.get("incident_actions")
+    if isinstance(actions, list):
+        retained = [
+            action
+            for action in actions
+            if not isinstance(action, dict) or action.get("host") != old
+        ]
+        if len(retained) != len(actions):
+            data["incident_actions"] = retained
+            dropped.append(f"incident_actions.{old}")
+    topology = data.get("topology")
+    if new is not None and isinstance(topology, dict):
+        _replace_topology_alias(topology, old, new)
+    elif _topology_contains(topology, old):
+        del data["topology"]
+        dropped.append("topology")
+    groups = data.get("host_groups")
+    if isinstance(groups, dict) and old in groups:
+        group = groups.pop(old)
+        if new is not None:
+            groups.setdefault(new, group)
+        else:
+            dropped.append(f"host_groups.{old}")
+
+
 def migrate_config(
     source: Path,
     target: Path,
@@ -142,103 +226,37 @@ def migrate_config(
     if auto_discover is not None and not isinstance(auto_discover, bool):
         raise LifecycleError("auto-discover migration policy must be boolean")
 
-    raw, source_config = _source_data(source_path)
+    data, source_config = _source_data(source_path)
     old_local_host = source_config.local_host
-    if drop_local_host:
-        new_local_host = None
-    elif local_host is not None:
-        new_local_host = local_host.strip()
-    elif old_local_host is not None:
-        new_local_host = current_hostname.strip()
-    else:
-        new_local_host = None
-    if new_local_host is not None and not is_safe_alias(new_local_host):
-        raise LifecycleError(f"invalid local host alias: {new_local_host}")
+    new_local_host = _new_local_host(
+        old_local_host, current_hostname, local_host, drop=drop_local_host
+    )
     if display_name is not None and new_local_host is None:
         raise LifecycleError("display name requires a migrated local host")
-
-    data = json.loads(json.dumps(raw, ensure_ascii=False))
-    hosts = list(source_config.hosts)
-    excludes = set(source_config.exclude_hosts)
-    if (
-        new_local_host is not None
-        and new_local_host != old_local_host
-        and new_local_host in hosts
-    ):
-        raise LifecycleError(
-            f"new local host alias already identifies another target: {new_local_host}"
-        )
-    if new_local_host is not None and new_local_host in excludes:
-        raise LifecycleError(f"new local host alias is excluded: {new_local_host}")
-    if (
-        old_local_host is not None
-        and new_local_host is not None
-        and new_local_host != old_local_host
-        and _topology_contains(raw.get("topology"), new_local_host)
-    ):
-        # Only a rename can fold two topology nodes into one and self-link.
-        # Guard exactly that: when the source has no local_host there is no
-        # rename, so deploying onto a machine that is already a topology node
-        # (a jump host, for example) stays a valid migration.
-        raise LifecycleError(
-            "new local host alias already appears in the configured topology: "
-            f"{new_local_host}"
-        )
+    _require_unused_alias(new_local_host, source_config, data.get("topology"))
 
     dropped: list[str] = []
+    hosts = list(source_config.hosts)
     if old_local_host is not None:
-        replacement = [
-            new_local_host if host == old_local_host else host
+        hosts = [
+            alias
             for host in hosts
-            if host != old_local_host or new_local_host is not None
+            if (alias := new_local_host if host == old_local_host else host) is not None
         ]
-        hosts = list(dict.fromkeys(replacement))
-        groups = data.get("host_groups")
-        old_group = (
-            groups.pop(old_local_host, None) if isinstance(groups, dict) else None
-        )
-        _pop_alias(data, "expected_gpu_counts", old_local_host, dropped)
-        _pop_alias(data, "host_overrides", old_local_host, dropped)
-        _pop_alias(data, "maintenance_windows", old_local_host, dropped)
-        incident_overrides = data.get("incident_overrides")
-        if isinstance(incident_overrides, dict):
-            host_overrides = incident_overrides.get("hosts")
-            if isinstance(host_overrides, dict) and old_local_host in host_overrides:
-                host_overrides.pop(old_local_host)
-                dropped.append(f"incident_overrides.hosts.{old_local_host}")
-        actions = data.get("incident_actions")
-        if isinstance(actions, list):
-            retained = [
-                action
-                for action in actions
-                if not isinstance(action, dict) or action.get("host") != old_local_host
-            ]
-            if len(retained) != len(actions):
-                data["incident_actions"] = retained
-                dropped.append(f"incident_actions.{old_local_host}")
-        topology = data.get("topology")
-        if new_local_host is not None and isinstance(topology, dict):
-            _replace_topology_alias(topology, old_local_host, new_local_host)
-        elif _topology_contains(topology, old_local_host):
-            data.pop("topology", None)
-            dropped.append("topology")
-        if old_group is not None and new_local_host is not None:
-            groups = data.setdefault("host_groups", {})
-            if isinstance(groups, dict):
-                groups.setdefault(new_local_host, old_group)
-        elif old_group is not None:
-            dropped.append(f"host_groups.{old_local_host}")
+        _rebind_local_metadata(data, old_local_host, new_local_host, dropped)
     elif new_local_host is not None:
         hosts.append(new_local_host)
 
-    data["hosts"] = hosts
-    data["local_host"] = new_local_host
-    data["ssh_config"] = ssh_config
     discovery = source_config.ssh_discovery
-    data["ssh_discovery"] = {
-        "mode": "topology",
-        "refresh_seconds": discovery.refresh_seconds,
-        "resolve_timeout_seconds": discovery.resolve_timeout_seconds,
+    data |= {
+        "hosts": list(dict.fromkeys(hosts)),
+        "local_host": new_local_host,
+        "ssh_config": ssh_config,
+        "ssh_discovery": {
+            "mode": "topology",
+            "refresh_seconds": discovery.refresh_seconds,
+            "resolve_timeout_seconds": discovery.resolve_timeout_seconds,
+        },
     }
     if auto_discover is not None:
         data["auto_discover"] = auto_discover
@@ -246,17 +264,10 @@ def migrate_config(
         overrides = data.setdefault("host_overrides", {})
         if isinstance(overrides, dict):
             overrides[new_local_host] = {"display_name": display_name}
-
-    incident_overrides = data.get("incident_overrides")
-    groups = data.get("host_groups")
-    if isinstance(incident_overrides, dict) and isinstance(groups, dict):
-        group_overrides = incident_overrides.get("groups")
-        if isinstance(group_overrides, dict):
-            configured_groups = set(groups.values())
-            for group in tuple(group_overrides):
-                if group not in configured_groups:
-                    group_overrides.pop(group)
-                    dropped.append(f"incident_overrides.groups.{group}")
+    for group in unused_group_overrides(data):
+        # Its last member left with the old machine.
+        del data["incident_overrides"]["groups"][group]
+        dropped.append(f"incident_overrides.groups.{group}")
 
     _private_target_directory(target_path.parent)
     _write_private_target(target_path, data)

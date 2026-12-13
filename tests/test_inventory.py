@@ -320,6 +320,19 @@ class InventoryTests(unittest.TestCase):
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(raw["incident_overrides"]["groups"], overrides)
 
+    def test_edits_keep_the_override_of_a_padded_host_alias(self) -> None:
+        # The loader strips aliases, so " gpu-01 " configures gpu-01.
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["hosts"] = [" gpu-01 "]
+        hosts = {"gpu-01": {"thresholds": {"disk_warning_pct": 92}}}
+        data["incident_overrides"] = {"hosts": hosts}
+        self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
+        self.inventory.update_host_group("gpu-01", "Training")
+
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["incident_overrides"]["hosts"], hosts)
+
     def test_exposes_topology_without_scanning_and_prunes_removed_links(self) -> None:
         self.inventory.change("add", "gpu-02")
         data = json.loads(self.config_path.read_text(encoding="utf-8"))

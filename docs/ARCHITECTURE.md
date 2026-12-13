@@ -70,11 +70,13 @@ interfaces without a runtime plugin registry.
 | `nvidia_csv.py` | field validation and the nvidia-smi GPU, process, and combined GPU-and-health parsers, each bounded and raising on malformed input; process names are taken verbatim because nvidia-smi does not quote them |
 | `probe_process.py` | collector process ownership and cancellation, with script delivery and output collection sharing one deadline and selector |
 | `remote_script.py` | the fixed `MONITOR_V9` collection script: protocol constants, template, the guard against stuck `nvidia-smi` and `df`, rendering |
+| `monitor_command.py` | the default command: loads configuration and capability, opens history and webhooks, runs the collector beside the HTTP server, and shuts both down in order |
 | `doctor.py` | read-only SSH reachability, connection-reuse, and collection diagnosis |
 | `workloads.py` | strict workload-identity record parsing, including per-PID CPU/memory footprint |
 | `service.py` | thread-safe current-state store and public service interfaces |
 | `service_scheduler.py` | configuration replacement, manual and periodic probes, background topology discovery, failure backoff, and completion draining during shutdown |
-| `process_transitions.py` | lock-free arithmetic over GPU process transitions: building one transition, same-instance identity, the open starts of a ring, and closing or reconciling restored open starts against the first live sample |
+| `process_samples.py` | what changed between two live process samples of one GPU: first-seen stamps, reused PIDs, started and stopped processes |
+| `process_transitions.py` | lock-free arithmetic over GPU process transitions: building one transition, matching a restored start to a live process, the open starts of a ring, and closing or reconciling restored open starts against the first live sample |
 | `telemetry_points.py` | compact in-memory history records: struct-packed host and GPU samples, process transitions |
 | `fleet_stats.py` | the snapshot's fleet-wide `stats` block: host, incident, GPU, and capacity totals over the serialized servers |
 | `storage_totals.py` | fleet storage totals that count each volume once: local filesystems per host and device, shared filesystems once per device; `tests/fixtures/storage_totals.json` pins it to the browser's `fleet-state.js` |

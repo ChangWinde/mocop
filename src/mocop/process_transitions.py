@@ -2,10 +2,11 @@
 
 The ``StateStore`` owns the process rings and the live process tables under
 its lock; this module holds the lock-free pieces it applies to them: building
-one transition, deciding whether two samples or a restored transition and a
-live sample describe the same process instance, listing the ``started``
-transitions a ring leaves open, and closing or reconciling those restored
-open transitions against the first live observation after a restart.
+one transition, deciding whether a restored transition and a live sample
+describe the same process instance, listing the ``started`` transitions a
+ring leaves open, and closing or reconciling those restored open transitions
+against the first live observation after a restart. ``process_samples``
+compares two live samples.
 """
 
 from __future__ import annotations
@@ -40,22 +41,6 @@ def process_transition(
         visible=visible,
         first_seen_at=process.first_seen_at,
     )
-
-
-def same_process_instance(previous: GpuProcess, current: GpuProcess) -> bool:
-    """False only when both samples carry workload start times that differ.
-
-    The workload's real start time (V7 protocol) distinguishes a new
-    process behind a reused PID from a continuously running one. When
-    either side lacks it (workloads disabled), the (pid, name) key alone
-    keeps identifying the process and first-seen stays a documented
-    lower bound.
-    """
-    previous_started = previous.workload.started_at if previous.workload else None
-    current_started = current.workload.started_at if current.workload else None
-    if previous_started is None or current_started is None:
-        return True
-    return previous_started == current_started
 
 
 def transition_matches_process(

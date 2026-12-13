@@ -137,6 +137,29 @@ class MigrationTests(unittest.TestCase):
         self.assertIn("maintenance_windows.old-monitor", result.dropped_fields)
         self.assertFalse((target.parent / "access-token").exists())
 
+    def test_keeps_overrides_of_a_padded_group_and_drops_unused_ones(self) -> None:
+        # The loader strips group names, so " Training " configures Training.
+        source = self.write_source(
+            hosts=["old-monitor", "gpu-01"],
+            local_host="old-monitor",
+            host_groups={"old-monitor": "Console", "gpu-01": " Training "},
+            incident_overrides={
+                "groups": {
+                    "Console": {"thresholds": {"swap_warning_pct": 70}},
+                    "Training": {"thresholds": {"disk_warning_pct": 90}},
+                }
+            },
+        )
+        target = self.root / "padded" / "config.json"
+
+        result = migrate_config(
+            source, target, current_hostname="new-monitor", drop_local_host=True
+        )
+
+        overrides = dict(load_private_config(target).group_incident_overrides)
+        self.assertEqual(list(overrides), ["Training"])
+        self.assertIn("incident_overrides.groups.Console", result.dropped_fields)
+
     def test_preserves_admission_policy_when_source_has_no_local_host(self) -> None:
         source = self.write_source(
             auto_discover=False,
