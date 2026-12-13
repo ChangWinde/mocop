@@ -262,7 +262,12 @@ try {
   await cdp.send("Runtime.enable");
   await cdp.send("Network.enable");
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: `const shouldChangeCadence = window.location.hash.includes("access_token=");
+    // __mocopFetchHook lets a check answer, delay, or count one request; a
+    // falsy answer falls through to the network.
+    source: `const pageFetch = window.fetch.bind(window);
+    window.__mocopFetchHook = null;
+    window.fetch = (url, options) => window.__mocopFetchHook?.(url, options) || pageFetch(url, options);
+    const shouldChangeCadence = window.location.hash.includes("access_token=");
     window.addEventListener("DOMContentLoaded", () => {
       if (!shouldChangeCadence) return;
       const select = document.querySelector("#refresh-interval");
@@ -1601,6 +1606,175 @@ try {
   assert.equal(navigation.cuda[0].split("=")[1].split(",").length, 2);
   assert.equal(navigation.cuda[1].split("=")[1].split(",").length, 1, "the copy button follows the requested count");
   assert.deepEqual(navigation.unread, ["无读数", "unknown"]);
+
+  // Defects the five-page rebuild shipped with (#60). One deepEqual, so a
+  // regression names every broken behavior at once.
+  const regressions = await cdp.evaluate(`(async () => {
+    const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+    const until = async (predicate) => {
+      for (let attempt = 0; attempt < 80 && !predicate(); attempt += 1) await settle(25);
+    };
+    const within = (promise, ms = 1_000) => Promise.race([promise, settle(ms).then(() => "stuck")]);
+    const result = {};
+
+    // A snapshot request on a half-open connection gives up at its deadline,
+    // and the next attempt goes through.
+    await until(() => !view.snapshotFetchInFlight);
+    const realTimeout = AbortSignal.timeout;
+    let deadline = null;
+    AbortSignal.timeout = (ms) => { deadline = ms; return realTimeout.call(AbortSignal, 30); };
+    window.__mocopFetchHook = (url, options) => url === "/api/snapshot" && new Promise((_, reject) => {
+      options.signal?.addEventListener("abort", () => reject(options.signal.reason));
+    });
+    const halfOpen = fetchSnapshot();
+    AbortSignal.timeout = realTimeout;
+    window.__mocopFetchHook = null;
+    result.request = { deadline, gaveUp: await within(halfOpen), recovered: await within(fetchSnapshot(), 5_000) };
+
+    // Filters, table, and CSV share the activity rule: held memory, a missing
+    // reading, and a missing process sample are not free.
+    const server = view.snapshot.servers.find((item) => item.host === "atlas-01");
+    const sample = structuredClone(server.gpus[0]);
+    const gpuWith = (changes) => ({
+      ...sample, uuid: "GPU-probe", temperature_c: 40, utilization_gpu_pct: 0, processes: [], processes_available: true, ...changes,
+    });
+    const unread = gpuWith({ utilization_gpu_pct: null, memory_used_mib: null });
+    const matches = (gpu) => serverMatchesFocus({ host: "probe", status: "online", stale: false, gpus: [gpu] });
+    const previousFilter = view.serverFilter;
+    view.serverFilter = "available";
+    result.available = {
+      free: matches(gpuWith({})),
+      held: matches(gpuWith({ processes: [{ pid: 1, name: "train", used_memory_mib: 4_096 }] })),
+      unread: matches(unread),
+      unsampled: matches(gpuWith({ processes_available: false })),
+    };
+    view.serverFilter = previousFilter;
+    const probeServer = { ...server, host: "probe" };
+    result.csvState = buildCsv([{ server: probeServer, gpu: unread }]).includes('"无读数"');
+    const cells = [...tableRow({ server: probeServer, gpu: unread }).querySelectorAll(".cell-value")]
+      .map((cell) => cell.textContent);
+    result.missingReadings = { dashes: cells.filter((text) => text.includes("—")).length, zeros: cells.filter((text) => /^0/.test(text)).length };
+
+    // A new window supersedes the report in flight; its late answer is dropped.
+    await until(() => !view.fleetUtilizationRequest);
+    const forgetUtilization = () => Object.assign(view, {
+      fleetUtilization: null, fleetUtilizationUrl: "", fleetUtilizationFetchedAt: 0, fleetUtilizationRenderKey: "",
+    });
+    forgetUtilization();
+    const asked = [];
+    window.__mocopFetchHook = (url) => url.startsWith("/api/reports/utilization") && (async () => {
+      asked.push(url.split("hours=")[1]);
+      await settle(url.endsWith("=24") ? 80 : 5);
+      return new Response(JSON.stringify({ window: url.split("hours=")[1] }), { status: 200 });
+    })();
+    for (const hours of ["24", "168"]) fetchReport("fleetUtilization", "/api/reports/utilization?hours=" + hours);
+    await settle(160);
+    result.report = { asked, shown: view.fleetUtilization?.window };
+    forgetUtilization();
+
+    // Open pages refresh an expired report from their own render.
+    const refreshed = { brief: 0, utilization: 0 };
+    window.__mocopFetchHook = (url) => {
+      if (url.startsWith("/api/brief")) refreshed.brief += 1;
+      if (url.startsWith("/api/reports/utilization")) refreshed.utilization += 1;
+      return null;
+    };
+    for (const [page, name] of [["alerts", "brief"], ["usage", "fleetUtilization"]]) {
+      showPage(page);
+      await until(() => !view[name + "Request"]);
+      refreshed[name === "brief" ? "brief" : "utilization"] = 0;
+      view[name + "FetchedAt"] = 0;
+      render();
+      await until(() => !view[name + "Request"]);
+    }
+    window.__mocopFetchHook = null;
+    result.refreshed = refreshed;
+
+    // The alerts page follows an incident update without a snapshot render.
+    showPage("alerts");
+    await until(() => view.incidentLoadingVersion == null && view.incidents);
+    const feed = await (await fetch("/api/incidents?limit=50")).json();
+    const replaceFeed = async (version, active) => {
+      window.__mocopFetchHook = (url) => url.startsWith("/api/incidents")
+        && Promise.resolve(new Response(JSON.stringify({ ...feed, version, active }), { status: 200 }));
+      view.incidentVersion = -1;
+      await syncIncidents();
+      window.__mocopFetchHook = null;
+      return document.querySelectorAll("#alert-list .alert-row").length;
+    };
+    result.alertRows = [
+      await replaceFeed(feed.version + 1, feed.active.slice(0, 1)),
+      await replaceFeed(feed.version, feed.active),
+    ];
+
+    // A transition whose condition is gone, and "search the fleet", land on
+    // the overview from other pages.
+    view.incidents.events.unshift({ ...view.incidents.events[0], host: "atlas-01", conditionKey: "gone", state: "resolved" });
+    view.incidentRenderKey = "";
+    renderIncidents();
+    document.querySelector("#incident-list .incident-item").click();
+    result.resolvedTransition = { page: view.page, host: view.selectedHost };
+    view.incidents.events.shift();
+    view.incidentRenderKey = "";
+    renderIncidents();
+    showPage("jobs");
+    searchFleetForProcess(server.gpus[0].processes[0]);
+    result.fleetSearch = { page: view.page, host: view.selectedHost };
+    view.query = "";
+    elements.search.value = "";
+
+    // Hidden pages neither rebuild the overview nor fetch its host history,
+    // and job run times keep ticking.
+    selectHost("atlas-01");
+    showPage("jobs", { hash: false });
+    await until(() => document.querySelector("#jobs-body tr"));
+    const runtime = document.querySelector("#jobs-body [data-duration-since]");
+    if (runtime) runtime.textContent = "frozen";
+    refreshRelativeTimes();
+    result.runtimeTicks = Boolean(runtime) && runtime.textContent !== "frozen";
+    let tables = 0;
+    let histories = 0;
+    const paintTable = renderTable;
+    renderTable = () => { tables += 1; };
+    window.__mocopFetchHook = (url) => { if (url.startsWith("/api/history")) histories += 1; return null; };
+    // The event stream may have replaced the snapshot since the first check.
+    const shown = view.snapshot.servers.find((item) => item.host === "atlas-01");
+    const lastSuccessAt = shown.lastSuccessAt;
+    shown.lastSuccessAt = "2020-01-01T00:00:00Z";
+    render();
+    syncHistory();
+    shown.lastSuccessAt = lastSuccessAt;
+    renderTable = paintTable;
+    window.__mocopFetchHook = null;
+    result.hiddenOverview = { tables, histories };
+
+    const pillColor = (state) => {
+      const pill = create("span", ("update-pill " + state).trim());
+      document.body.append(pill);
+      const { color } = getComputedStyle(pill);
+      pill.remove();
+      return color;
+    };
+    result.pillColors = new Set(["", "available", "failed", "busy"].map(pillColor)).size;
+
+    selectHost("all");
+    showPage("overview");
+    return result;
+  })()`, true);
+  assert.deepEqual(regressions, {
+    request: { deadline: 20_000, gaveUp: false, recovered: true },
+    available: { free: true, held: false, unread: false, unsampled: false },
+    csvState: true,
+    missingReadings: { dashes: 2, zeros: 0 },
+    report: { asked: ["24", "168"], shown: "168" },
+    refreshed: { brief: 1, utilization: 1 },
+    alertRows: [1, 3],
+    resolvedTransition: { page: "overview", host: "atlas-01" },
+    fleetSearch: { page: "overview", host: "all" },
+    runtimeTicks: true,
+    hiddenOverview: { tables: 0, histories: 0 },
+    pillColors: 4,
+  });
 
   // The self-check reconciles browser numbers with the server's aggregates
   // and /api/capacity; on a consistent fixture every row passes.
