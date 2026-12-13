@@ -65,7 +65,7 @@ interfaces without a runtime plugin registry.
 | `metrics.py` | deterministic OpenMetrics 1.0 snapshot exposition |
 | `capacity.py` | server-side twin of the browser capacity matcher behind `GET /api/capacity` |
 | `brief.py` | the situation brief behind `GET /api/brief` and `mocop brief`: fleet status, actionable conditions with shared filesystems collapsed, changes and recurring conditions over a window, idle capacity, per-owner usage with idle share, composed from the projections the dashboard already shows, plus its text rendering |
-| `ssh_failures.py` | sanitized classification of OpenSSH client failures into the published `servers[].message` vocabulary, and the stale-multiplex retry decision |
+| `ssh_failures.py` | sanitized classification of OpenSSH client failures into the published `servers[].message` vocabulary, and the decision to retry once over a fresh connection |
 | `probe.py` | fixed remote probe and its production `ssh` command (shared with the doctor), protocol section parsing, metric baselines |
 | `nvidia_csv.py` | field validation and the nvidia-smi GPU, process, and combined GPU-and-health parsers, each bounded and raising on malformed input; process names are taken verbatim because nvidia-smi does not quote them |
 | `probe_process.py` | collector process ownership and cancellation, with script delivery and output collection sharing one deadline and selector |

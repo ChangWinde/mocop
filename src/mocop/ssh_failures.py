@@ -3,8 +3,8 @@
 The probe never shows an operator or an agent what the SSH client printed —
 stderr can name users, addresses, and key paths — so failures are reduced to
 the stable vocabulary in ``models.SERVER_MESSAGES``. The same stderr decides
-whether a failed attempt was a stale multiplexed transport worth one retry
-over a fresh connection.
+whether a failed attempt is worth one retry over a fresh connection: a stale
+multiplexed transport, or a connection closed before the key exchange.
 """
 
 from __future__ import annotations
@@ -63,7 +63,12 @@ def classify_ssh_failure(stderr: str) -> str:
 
 
 def is_retryable_ssh_transport_failure(stderr: str) -> bool:
-    """Recognize stale multiplexed sessions without retrying hard failures.
+    """Recognize transient transport losses without retrying hard failures.
+
+    A server or load balancer that drops a connection before the key exchange
+    has run nothing yet and usually accepts the next one. The classification
+    names the root cause first, so a key exchange that failed because of a jump
+    host or an unreachable target is not retried.
 
     A healthy master can still emit ``mux_client_request_session`` or
     ``control socket connect`` while refusing a session or denying access to
@@ -89,7 +94,10 @@ def is_retryable_ssh_transport_failure(stderr: str) -> bool:
         "broken pipe",
         "read from master failed",
     )
-    return any(marker in normalized for marker in stale_markers)
+    return any(marker in normalized for marker in stale_markers) or (
+        "exchange_identification" in normalized
+        and classify_ssh_failure(stderr) == "SSH connection closed during key exchange"
+    )
 
 
 def force_fresh_transport(command: list[str]) -> list[str]:

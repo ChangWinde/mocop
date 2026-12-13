@@ -65,6 +65,10 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- A probe whose connection the server closes before the key exchange retries
+  once over a fresh connection within the same probe timeout. Each such drop
+  opened a connectivity alert for 30 seconds, although the next connection
+  worked. `transportRetried` and `transportRetries` count these retries too.
 - Topology discovery keeps a jump host out of the monitored hosts after every
   host behind it was excluded. Only the remaining hosts were asked for their
   routes, so the jump host became an ordinary target and raised connectivity
