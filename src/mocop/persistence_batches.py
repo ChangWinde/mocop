@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import timedelta, timezone
 from typing import TYPE_CHECKING
 
-from .models import utc_iso
 from .persistence_criteria import prepare_incident_write
-from .persistence_gpu import filter_gpu_points, gpu_cutoff
+from .persistence_gpu import filter_gpu_points
 from .persistence_records import (
     _GpuTelemetryWrite,
     _IncidentStateWrite,
@@ -26,8 +24,6 @@ def commit_batch(
     connection: sqlite3.Connection,
     writes: tuple[_Write, ...],
 ) -> bool:
-    from .persistence import datetime
-
     # Without companion metadata, incident and GPU writes cannot be stored, and
     # without rollups neither can GPU samples; reject only those writes so the
     # host history queued beside them in the same batch is still committed.
@@ -45,13 +41,7 @@ def commit_batch(
                     isinstance(item, _GpuTelemetryWrite) and item.points
                     for item in writes
                 ):
-                    now = datetime.now(timezone.utc) - timedelta(
-                        hours=self._config.retention_hours
-                    )
-                    cutoff = gpu_cutoff(
-                        connection,
-                        utc_iso(now),
-                    )
+                    cutoff = self._gpu_boundary(connection, self._now())
                 for item in writes:
                     if isinstance(item, _GpuTelemetryWrite) and cutoff is not None:
                         retained = filter_gpu_points(item.points, cutoff)
@@ -80,12 +70,10 @@ def commit_batch(
         with self._status_lock:
             self._written_records += written_records
             self._dropped_writes += dropped_writes + rejected
-            # Writes are rejected only while degraded; that reason outlasts
-            # any one batch, and a retention drop is this batch's own news.
-            self._last_error = (
-                "history write outside retention window"
-                if dropped_writes and not rejected
-                else self._degraded
+            # A standing reason outlasts any one batch (writes are rejected only
+            # while degraded); a lone retention drop is this batch's own news.
+            self._last_error = self._standing_error() or (
+                "history write outside retention window" if dropped_writes else None
             )
         return not rejected
 

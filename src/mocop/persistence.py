@@ -33,9 +33,9 @@ from .persistence_rollups import (
 from .persistence_schema import (
     COMPANION_INDEX_STATEMENTS,
     COMPANION_TABLE_STATEMENTS,
-    CREATE_SCHEMA_STATEMENTS,
-    GPU_TABLE_STATEMENTS,
     LEGACY_MEMORY_BASELINE,
+    PROCESS_EVENTS_STATEMENTS,
+    SCHEMA_UPGRADES,
     SCHEMA_VERSION,
 )
 from .persistence_space import (
@@ -110,6 +110,8 @@ class SqliteTelemetryPersistence:
         # Why companion or rollup writes stay off for this process; reported
         # until restart, and the reason a rejected write gives.
         self._degraded: str | None = None
+        # Set while the durable GPU cutoff lies in the future.
+        self._gpu_paused: str | None = None
         self._prepare_database()
         self._writer = threading.Thread(
             target=self._write_loop,
@@ -260,18 +262,11 @@ class SqliteTelemetryPersistence:
                     version = int(
                         connection.execute("PRAGMA user_version").fetchone()[0]
                     )
-                    if version not in {0, 1, 2, SCHEMA_VERSION}:
+                    if version not in SCHEMA_UPGRADES:
                         raise PersistenceError(
                             f"unsupported history schema version: {version}"
                         )
-                    if version == 0:
-                        self._create_schema(connection)
-                    elif version == 1:
-                        self._migrate_v1(connection)
-                    elif version == 2:
-                        self._migrate_v2(connection)
-                    elif version == 3:
-                        self._migrate_v3(connection)
+                    self._apply_schema(connection, SCHEMA_UPGRADES[version])
                     self._companions_enabled = len(companion_tables(connection)) == 4
                     cutoff = self._prune(connection, reclaim_pages=0)
                 # Pages the prune (or a long downtime's worth of expiry) left on
@@ -303,8 +298,9 @@ class SqliteTelemetryPersistence:
                 )
                 self._rollups_enabled = rollup_error is None
                 self._degraded = rollup_error
-                if rollup_error is not None:
-                    self._set_error(rollup_error)
+                standing_error = self._standing_error()
+                if standing_error is not None:
+                    self._set_error(standing_error)
             self._path.chmod(0o600)
         except PersistenceError:
             raise
@@ -312,22 +308,6 @@ class SqliteTelemetryPersistence:
             raise PersistenceError(
                 "cannot initialize SQLite history persistence"
             ) from exc
-
-    @classmethod
-    def _create_schema(cls, connection: sqlite3.Connection) -> None:
-        cls._apply_schema(connection, CREATE_SCHEMA_STATEMENTS)
-
-    @classmethod
-    def _migrate_v1(cls, connection: sqlite3.Connection) -> None:
-        cls._apply_schema(connection, GPU_TABLE_STATEMENTS)
-
-    @classmethod
-    def _migrate_v2(cls, connection: sqlite3.Connection) -> None:
-        cls._apply_schema(connection, ())
-
-    @classmethod
-    def _migrate_v3(cls, connection: sqlite3.Connection) -> None:
-        cls._apply_schema(connection, ())
 
     @staticmethod
     def _apply_schema(
@@ -362,7 +342,7 @@ class SqliteTelemetryPersistence:
                 connection.execute(
                     "ALTER TABLE process_events RENAME TO process_events_sequenced"
                 )
-                for statement in GPU_TABLE_STATEMENTS[2:4]:
+                for statement in PROCESS_EVENTS_STATEMENTS:
                     connection.execute(statement)
                 connection.execute(
                     """
@@ -537,18 +517,45 @@ class SqliteTelemetryPersistence:
 
     _write = staticmethod(_write)
 
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(timezone.utc)
+
+    def _retention_cutoff(self, now: datetime) -> str:
+        return utc_iso(now - timedelta(hours=self._config.retention_hours))
+
+    def _gpu_boundary(self, connection: sqlite3.Connection, now: datetime) -> str:
+        """The durable GPU cutoff, noting when it refuses every new sample.
+
+        The cutoff never moves back (ADR-0031). After a clock jumped forward
+        by more than the retention and was corrected, it lies in the future
+        until the clock reaches it or the operator resets it.
+        """
+        boundary = gpu_cutoff(connection, self._retention_cutoff(now))
+        self._gpu_paused = (
+            f"GPU history is paused until {boundary}: "
+            "its retention cutoff is ahead of the clock"
+            if boundary > utc_iso(now)
+            else None
+        )
+        return boundary
+
+    def _standing_error(self) -> str | None:
+        """Why GPU writes stay refused; a successful batch does not clear it."""
+        return self._degraded or self._gpu_paused
+
     def _prune(
         self,
         connection: sqlite3.Connection,
         *,
         reclaim_pages: int = _VACUUM_PAGES_PER_PRUNE,
     ) -> str:
-        now = datetime.now(timezone.utc)
-        cutoff_text = utc_iso(now - timedelta(hours=self._config.retention_hours))
+        now = self._now()
+        cutoff_text = self._retention_cutoff(now)
         connection.execute("DELETE FROM history WHERE observed_at < ?", (cutoff_text,))
         prune_incidents(connection, cutoff_text, companions=self._companions_enabled)
         if self._companions_enabled:
-            prune_gpu(connection, gpu_cutoff(connection, cutoff_text))
+            prune_gpu(connection, self._gpu_boundary(connection, now))
         else:
             bootstrap_gpu_retention(connection, cutoff_text, self._config.max_bytes)
         connection.execute(

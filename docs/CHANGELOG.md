@@ -80,6 +80,10 @@ All notable changes are documented here. This project follows Semantic Versionin
   U+2029 were refused in a maintenance reason but accepted elsewhere.
 - A configuration integer of the wrong type says "must be an integer"
   everywhere; some fields reported only their range.
+- Persistence status reports when GPU history is paused because the clock
+  once jumped ahead by more than the retention. Every GPU sample was refused
+  while the next host-history write turned the status healthy again.
+  OPERATIONS.md documents the reset.
 - History persistence keeps reporting "hourly rollups wait for retention to
   free space" until restart. The next successful history write cleared it,
   so status read healthy while every GPU sample was still rejected, and the

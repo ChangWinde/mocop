@@ -23,7 +23,7 @@ HISTORY_FIELDS = (
     "gpuTemperatureC",
 )
 
-GPU_TABLE_STATEMENTS = (
+_GPU_HISTORY_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS gpu_history (
         host TEXT NOT NULL,
@@ -39,6 +39,8 @@ GPU_TABLE_STATEMENTS = (
     ) WITHOUT ROWID
     """,
     "CREATE INDEX IF NOT EXISTS gpu_history_observed_at ON gpu_history(observed_at)",
+)
+PROCESS_EVENTS_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS process_events (
         host TEXT NOT NULL,
@@ -58,6 +60,7 @@ GPU_TABLE_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS process_events_observed_at"
     " ON process_events(observed_at)",
 )
+_GPU_TABLE_STATEMENTS = _GPU_HISTORY_STATEMENTS + PROCESS_EVENTS_STATEMENTS
 CREATE_SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS history (
@@ -100,7 +103,14 @@ CREATE_SCHEMA_STATEMENTS = (
     """,
     "CREATE INDEX IF NOT EXISTS incident_events_observed_at"
     " ON incident_events(observed_at)",
-) + GPU_TABLE_STATEMENTS
+) + _GPU_TABLE_STATEMENTS
+# The DDL each supported ``user_version`` still needs; 0 is a new database.
+SCHEMA_UPGRADES: dict[int, tuple[str, ...]] = {
+    0: CREATE_SCHEMA_STATEMENTS,
+    1: _GPU_TABLE_STATEMENTS,
+    2: (),
+    SCHEMA_VERSION: (),
+}
 
 # Additive companions preserve the released positional INSERT contracts.
 GPU_RETENTION_STATEMENT = (
