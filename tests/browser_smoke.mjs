@@ -2989,6 +2989,84 @@ try {
     "fleet resource panel rebuilds when a host publishes a new sample",
   );
 
+  // A page that nobody sees gives its event stream up, so the service stops
+  // counting a viewer, and has live data again within a second of being shown.
+  // An armed capacity watch keeps the stream, because its notification is for
+  // a page in the background; the stream goes once another tab stops the watch.
+  const background = await cdp.evaluate(`(async () => {
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const until = async (condition, timeoutMs = 10_000) => {
+      const started = performance.now();
+      while (!(await condition())) {
+        if (performance.now() - started > timeoutMs) return null;
+        await pause(20);
+      }
+      return Math.round(performance.now() - started);
+    };
+    const openStreams = async () =>
+      (await (await fetch("/fixture/audit")).json()).openEventStreams;
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    const show = (visible) => {
+      hidden = !visible;
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    let requests = [];
+    window.__mocopFetchHook = (url) => {
+      if (url.startsWith("/api/")) requests.push(url);
+      return null;
+    };
+    const probe = new AbortController();
+    const encoding = (await fetch("/api/events", { signal: probe.signal }))
+      .headers.get("content-encoding");
+    probe.abort();
+    const connectedBefore = await until(async () => (await openStreams()) === 1);
+
+    show(false);
+    const released = await until(async () => (await openStreams()) === 0);
+    requests = [];
+    const hiddenVersion = view.snapshot.version;
+    await pause(1_500);
+    const whileHidden = { requests, moved: view.snapshot.version !== hiddenVersion };
+    requests = [];
+    show(true);
+    const restoredMs = await until(() => view.snapshot.version !== hiddenVersion);
+    await pause(1_200);
+    const onReturn = requests.filter((url) => url === "/api/events" || url === "/api/snapshot");
+
+    capacityWatch.saveWatch({ gpuCount: 256, minVramGiB: 512, model: "any" });
+    view.capacityWatch = capacityWatch.loadWatch();
+    requests = [];
+    show(false);
+    const watchedVersion = view.snapshot.version;
+    const watchedMs = await until(() => view.snapshot.version > watchedVersion + 1);
+    const whileWatching = {
+      streams: await openStreams(),
+      reconnects: requests.filter((url) => url === "/api/events").length,
+    };
+    capacityWatch.clearWatch();
+    const stoppedByOtherTab = await until(async () => (await openStreams()) === 0);
+    show(true);
+    const connectedAfter = await until(async () => (await openStreams()) === 1);
+    delete document.hidden;
+    window.__mocopFetchHook = null;
+    return {
+      encoding, connectedBefore, released, whileHidden, restoredMs, onReturn,
+      watchedMs, whileWatching, stoppedByOtherTab, connectedAfter,
+    };
+  })()`, true);
+  assert.equal(background.encoding, "gzip");
+  assert.notEqual(background.connectedBefore, null);
+  assert.notEqual(background.released, null, "a hidden page closes its stream");
+  assert.deepEqual(background.whileHidden, { requests: [], moved: false });
+  assert(background.restoredMs !== null && background.restoredMs < 1_000,
+    `live again ${background.restoredMs} ms after being shown`);
+  assert.deepEqual(background.onReturn, ["/api/events"]);
+  assert.notEqual(background.watchedMs, null, "an armed watch keeps live data in the background");
+  assert.deepEqual(background.whileWatching, { streams: 1, reconnects: 0 });
+  assert.notEqual(background.stoppedByOtherTab, null);
+  assert.notEqual(background.connectedAfter, null);
+
   const reloaded = cdp.waitFor("Page.loadEventFired", 30_000);
   await cdp.send("Page.reload");
   await reloaded;
@@ -3327,7 +3405,7 @@ try {
     heartbeat, topologyBenchmark, programSearchBenchmark,
     capacity, owners, ownersUsage, ownersDrilldown,
     incidentMaintenance, grouping, emptyFleet,
-    personalization, gpuTasks, resilience,
+    personalization, gpuTasks, resilience, background,
     persistedAppearance, persistedTaskSort, mobile, removedBackground, meta, audit,
   }));
 } catch (error) {

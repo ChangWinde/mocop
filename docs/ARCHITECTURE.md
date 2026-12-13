@@ -413,6 +413,10 @@ rejected notification-only and bootstrap-script alternatives.
   the same parser serves the explicit `authentication: "none"` mode without a header.
   A stream that delivers no byte for 35 seconds is treated as half-open and
   aborted; the dashboard then polls snapshots and reconnects.
+- A hidden dashboard closes its stream and stops polling, so it is no viewer and
+  the probes return to the unattended cadence. Showing it opens a new stream,
+  which starts with the current snapshot. An armed capacity watch keeps the
+  stream open, because its notification is meant for a page in the background.
 - `/healthz` reports process liveness; `/readyz` requires a discovered target and one successful sample.
 - The default listener is loopback. Remote access requires external TLS and authenticated authorization.
 - A fatal collector scheduler failure exits the process non-zero so the user service restarts it.
@@ -473,7 +477,8 @@ and is unit-tested in Node by `tests/<leaf>_test.mjs`:
 | `incident-text.js` | the operator-facing wording for collector failures (the exact probe vocabulary, kept aligned by a repository test), incident conditions, state labels, and evidence |
 | `diagnosis-text.js` | the incident dialog's guidance: fixed title, summary, and next steps per condition category, with the first connectivity step chosen by the failure classification |
 | `keyed-loader.js` | bounded-backoff loading of one keyed resource: single flight, success-confirmed keys, one 4–30 s retry timer, stale-response rejection |
-| `event-stream.js` | one authenticated read of `/api/events`: SSE framing over fetch streaming, a 35 s idle watchdog that aborts a half-open stream so the dashboard falls back to polling, and the 1.2–30 s reconnect backoff after failed or refused streams |
+| `event-stream.js` | one authenticated read of `/api/events`: SSE framing over fetch streaming, and a 35 s idle watchdog that aborts a half-open stream so the dashboard falls back to polling |
+| `live-connection.js` | when a stream is open: one at a time while the page is seen or a capacity watch is armed, none otherwise, and the 1.2–30 s reconnect backoff after failed or refused streams |
 | `api-contracts.js` | payload contracts: bounded normalizers for snapshot, incidents, inventory, collector, maintenance, group, and topology responses that throw on anything malformed |
 | `process-search.js` | NFKC term normalization, bounded process/GPU matching, ranking and memory ordering |
 | `process-inventory.js` | selected-server process listing and truthful empty-state copy for unavailable samples |

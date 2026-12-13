@@ -98,7 +98,8 @@ The verification surface intentionally includes more than happy-path unit tests:
   shutdown tests cover full queues and delayed workers;
 - migrations, restart restoration, retention pruning, corrupt input, and
   disabled optional adapters have regression coverage; and
-- the real browser fixture covers authenticated SSE reconnects, responsive
+- the real browser fixture covers authenticated SSE reconnects, a hidden page
+  that gives its stream up and recovers within a second, responsive
   layout, keyboard focus, bounded process views, filters, drill-down, copy
   actions, and global search transitions.
 

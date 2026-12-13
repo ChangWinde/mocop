@@ -266,9 +266,9 @@ class DemoNotificationSink:
 
 
 class DemoRequestHandler(MonitorRequestHandler):
-    """The real request handler plus two audit counters the smoke test reads:
-    dashboard-path reads that arrived without the viewer marker, and private
-    requests that arrived without the Bearer token.
+    """The real request handler plus the audit counters the smoke test reads:
+    dashboard-path reads that arrived without the viewer marker, private
+    requests that arrived without the Bearer token, and open event streams.
     """
 
     def _respond_to_read_request(self) -> None:
@@ -287,10 +287,18 @@ class DemoRequestHandler(MonitorRequestHandler):
                     "unauthenticatedPrivateRequests": (
                         self.monitor_server.unauthenticated_private_requests
                     ),
+                    "openEventStreams": self.monitor_server.open_event_streams,
                 }
             )
             return
         super()._respond_to_read_request()
+
+    def _send_events(self) -> None:
+        self.monitor_server.open_event_streams += 1
+        try:
+            super()._send_events()
+        finally:
+            self.monitor_server.open_event_streams -= 1
 
     def _require_authentication(self, path: str) -> bool:
         if (
@@ -645,6 +653,7 @@ def main() -> int:
     )
     server.unmarked_dashboard_reads = 0
     server.unauthenticated_private_requests = 0
+    server.open_event_streams = 0
     server.RequestHandlerClass = DemoRequestHandler
     try:
         server.serve_forever()

@@ -627,7 +627,9 @@ the browser `EventSource` API cannot attach an `Authorization` header. The
 stream requires the capability unless the configuration sets
 `authentication: "none"`. The dashboard aborts a stream that delivers no byte
 for 35 seconds, shows 轮询同步 while it polls `GET /api/snapshot`, and then
-reconnects.
+reconnects. It also closes the stream while its page is hidden, so a background
+tab does not count as a viewer, and opens a new one when the page is shown. An
+armed capacity watch keeps the stream in the background.
 
 ### GET /api/history
 

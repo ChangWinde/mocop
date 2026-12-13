@@ -5,7 +5,8 @@
 // the flow, or a tunnel that lost its peer without sending FIN or RST. The
 // watchdog aborts such a request, which makes the read reject, so the caller
 // falls back to polling and reconnects instead of waiting on it forever. No
-// DOM and no state: the caller supplies the request and the frame handler.
+// DOM and no state: the caller supplies the request and the frame handler, and
+// may end the read early through its own signal.
 (() => {
   "use strict";
 
@@ -17,12 +18,13 @@
     appendChunk,
     onOpen,
     onFrame,
-    active = () => true,
+    signal,
     idleTimeoutMs = IDLE_TIMEOUT_MS,
     schedule = globalThis.setTimeout,
     cancel = globalThis.clearTimeout,
   }) {
     const controller = new AbortController();
+    signal.addEventListener("abort", () => controller.abort(), { once: true });
     let timer = null;
     let stalled = false;
     // Each byte rearms the watchdog; the first arm also bounds a request
@@ -43,7 +45,7 @@
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      while (active()) {
+      while (true) {
         const { done, value } = await reader.read();
         if (done) return;
         arm();
@@ -66,12 +68,5 @@
     }
   }
 
-  // Delay before the next connect after consecutive failed reads: 1.2 s,
-  // doubling to a 30 s ceiling, so a client refused with 503 at the stream
-  // limit stops retrying every 1.2 s while the service stays reachable.
-  function reconnectDelayMs(failures) {
-    return Math.min(30_000, 1_200 * 2 ** Math.max(0, Math.min(failures, 16) - 1));
-  }
-
-  globalThis.MocopEventStream = Object.freeze({ IDLE_TIMEOUT_MS, read, reconnectDelayMs });
+  globalThis.MocopEventStream = Object.freeze({ IDLE_TIMEOUT_MS, read });
 })();
