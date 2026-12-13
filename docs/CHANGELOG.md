@@ -62,6 +62,10 @@ All notable changes are documented here. This project follows Semantic Versionin
   monitored nodes, collection, service and data, and self-check.
 - The background image status shows only whether a background is set;
   rejection reasons still explain a refused file.
+- `GET /api/events` sends each client at most one snapshot per second and
+  compresses the stream with gzip when the client accepts it. An open dashboard
+  took 2,266 KB per minute on a deployment with eight monitored hosts; replaying
+  the same revisions now takes 13 KB. The events keep their format.
 
 ### Fixed
 

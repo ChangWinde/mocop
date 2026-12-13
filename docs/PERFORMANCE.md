@@ -81,6 +81,12 @@ re-run of the runtime profile against the current tree.
   and the HTTP server serializes that revision once. Public snapshot reads receive a
   deep copy, so client mutation cannot alter cached state. The browser coalesces
   same-frame work with `requestAnimationFrame`.
+- Each event-stream client receives at most one snapshot per second, in one gzip
+  stream when it accepts that. Replaying a 128-second recording of a deployment
+  with eight monitored hosts (162 revisions, 30.6 KB on average), the stream
+  needed 13 KB per minute instead of 2,266 KB
+  ([ADR-0037](adr/0037-pace-and-compress-the-event-stream.md) compares the
+  alternatives).
 - GPU groups, host lists, heatmap cells, and incident panels reuse DOM when their input signature is unchanged; the browser consumes backend incident decisions instead of re-evaluating thresholds.
 - GPU groups start collapsed, which bounds initial table rendering in the cluster-wide view.
 - Maintenance evaluation is an in-memory pass over the configured host-window map during snapshot publication; it starts no timer, process, probe, or database write.
