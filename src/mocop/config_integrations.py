@@ -10,20 +10,24 @@ defaults. ``config_loader`` orchestrates; this module owns these sections.
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Any
 
 from .config import (
     TOPOLOGY_LABEL_MAX_LENGTH,
     TOPOLOGY_MAX_LINKS,
     TOPOLOGY_TRANSPORTS,
-    ConfigError,
     ConnectionTopologyConfig,
     PersistenceConfig,
     TopologyLinkConfig,
     WebhookConfig,
     WorkloadConfig,
     is_safe_alias,
+)
+from .config_values import (
+    ConfigError,
+    bounded_integer,
+    bounded_number,
+    is_visible_text,
 )
 
 _TOPOLOGY_KEYS = {"root", "links"}
@@ -95,15 +99,7 @@ def connection_topology(raw: object) -> ConnectionTopologyConfig:
         label_value = item.get("label")
         if label_value is None:
             normalized_label = None
-        elif (
-            not isinstance(label_value, str)
-            or not label_value.strip()
-            or len(label_value.strip()) > TOPOLOGY_LABEL_MAX_LENGTH
-            or any(
-                unicodedata.category(character).startswith("C")
-                for character in label_value
-            )
-        ):
+        elif not is_visible_text(label_value, TOPOLOGY_LABEL_MAX_LENGTH, required=True):
             raise ConfigError(
                 f"{label}.label must contain at most "
                 f"{TOPOLOGY_LABEL_MAX_LENGTH} visible characters"
@@ -146,21 +142,17 @@ def persistence_config(data: dict[str, Any]) -> PersistenceConfig:
     enabled = raw.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ConfigError("persistence.enabled must be true or false")
-
-    def integer(key: str, default: int, minimum: int, maximum: int) -> int:
-        value = raw.get(key, default)
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ConfigError(f"persistence.{key} must be an integer")
-        if not minimum <= value <= maximum:
-            raise ConfigError(
-                f"persistence.{key} must be between {minimum} and {maximum}"
-            )
-        return value
-
     return PersistenceConfig(
         enabled=enabled,
-        retention_hours=integer("retention_hours", 168, 1, 8760),
-        max_bytes=integer("max_bytes", 134_217_728, 8_388_608, 1_073_741_824),
+        retention_hours=bounded_integer(
+            raw.get("retention_hours", 168), "persistence.retention_hours", 1, 8760
+        ),
+        max_bytes=bounded_integer(
+            raw.get("max_bytes", 134_217_728),
+            "persistence.max_bytes",
+            8_388_608,
+            1_073_741_824,
+        ),
     )
 
 
@@ -192,12 +184,7 @@ def webhook_configs(data: dict[str, Any]) -> tuple[WebhookConfig, ...]:
         minimum: float,
         maximum: float,
     ) -> float:
-        value = raw.get(key, default)
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ConfigError(f"{label}.{key} must be a number")
-        if not minimum <= value <= maximum:
-            raise ConfigError(f"{label}.{key} must be between {minimum} and {maximum}")
-        return float(value)
+        return bounded_number(raw.get(key, default), f"{label}.{key}", minimum, maximum)
 
     for index, raw in enumerate(raw_items):
         label = f"webhooks[{index}]"
@@ -234,13 +221,9 @@ def webhook_configs(data: dict[str, Any]) -> tuple[WebhookConfig, ...]:
         ):
             raise ConfigError(f"{label}.events contains invalid or duplicate states")
 
-        max_attempts = raw.get("max_attempts", 3)
-        if (
-            isinstance(max_attempts, bool)
-            or not isinstance(max_attempts, int)
-            or not 1 <= max_attempts <= 8
-        ):
-            raise ConfigError(f"{label}.max_attempts must be between 1 and 8")
+        max_attempts = bounded_integer(
+            raw.get("max_attempts", 3), f"{label}.max_attempts", 1, 8
+        )
         allow_private = raw.get("allow_private_networks", False)
         if not isinstance(allow_private, bool):
             raise ConfigError(f"{label}.allow_private_networks must be true or false")

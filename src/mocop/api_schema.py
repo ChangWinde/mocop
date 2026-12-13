@@ -9,12 +9,12 @@ values, raising the stable machine-readable codes the reference documents.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import parse_qs
 
 from .config import is_safe_alias
+from .config_values import has_only_visible_characters, is_integer
 
 
 class QueryError(ValueError):
@@ -68,12 +68,6 @@ class QuerySchema:
         }
 
 
-def _valid_text(value: str) -> bool:
-    return 1 <= len(value) <= 128 and not any(
-        ord(character) < 32 for character in value
-    )
-
-
 def parse_query(schema: QuerySchema, query: str) -> dict[str, object]:
     """Validate a raw query string against ``schema``.
 
@@ -98,7 +92,9 @@ def parse_query(schema: QuerySchema, query: str) -> dict[str, object]:
             continue
         if parameter.kind == "alias" and not is_safe_alias(given[0]):
             raise shape_error
-        if parameter.kind in {"identity", "text"} and not _valid_text(given[0]):
+        if parameter.kind in {"identity", "text"} and not (
+            0 < len(given[0]) <= 128 and has_only_visible_characters(given[0])
+        ):
             raise shape_error
         supplied[name] = given[0]
     values: dict[str, object] = {}
@@ -174,11 +170,9 @@ class BodyField:
             return self.nullable
         if self.kind in {"alias", "enum", "text", "timestamp"}:
             return isinstance(value, str)
-        if isinstance(value, bool):
-            return False
         if self.kind == "integer":
-            return isinstance(value, int)
-        return isinstance(value, int | float)
+            return is_integer(value)
+        return is_integer(value) or isinstance(value, float)
 
     def accepts(self, value: object) -> bool:
         """Value-level check for a well-typed value."""
@@ -192,13 +186,9 @@ class BodyField:
             return value in self.values
         if self.minimum is None:
             return True
-        try:
-            numeric = float(value)
-        except OverflowError:
-            # JSON integers have unbounded precision; huge ones are invalid.
-            return False
         assert self.maximum is not None
-        return math.isfinite(numeric) and self.minimum <= value <= self.maximum
+        # The comparison also refuses NaN, the infinities, and huge integers.
+        return self.minimum <= value <= self.maximum
 
 
 @dataclass(frozen=True, slots=True)

@@ -13,8 +13,8 @@ from unittest.mock import Mock, patch
 from mocop.__main__ import main
 from mocop.api_manifest import API_ROUTES, AUTHENTICATION_MODES
 from mocop.client import request
-from mocop.config import ConfigError
 from mocop.config_loader import load_config
+from mocop.config_values import ConfigError
 from mocop.lifecycle import UserServiceManager
 from mocop.service import StateStore
 from mocop.web import MonitorHttpServer

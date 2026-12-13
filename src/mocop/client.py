@@ -28,8 +28,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from . import __version__
 from .api_manifest import API_ROUTES, EVENT_STREAM_RESPONSE_TYPE, RESPONSE_TYPES
-from .config import ConfigError, MonitorConfig
+from .config import MonitorConfig
 from .config_loader import load_config, resolve_config_path
+from .config_values import ConfigError
 from .hostnames import local_base_url
 from .lifecycle import LifecycleError, access_token_path, read_access_token
 

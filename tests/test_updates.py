@@ -10,10 +10,10 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
+from mocop.config_values import ConfigError
 from mocop.updates import (
     UpdateManager,
     UpdatesConfig,
-    UpdatesPolicyError,
     parse_release_tag,
     parse_updates_config,
 )
@@ -114,7 +114,7 @@ class UpdatesPolicyTests(unittest.TestCase):
             {"check_interval_seconds": True},
             {"check_interval_seconds": 100_000},
         ):
-            with self.subTest(raw=raw), self.assertRaises(UpdatesPolicyError):
+            with self.subTest(raw=raw), self.assertRaises(ConfigError):
                 parse_updates_config(raw)
 
     def test_release_tags_are_strict_semver(self) -> None:
