@@ -152,13 +152,21 @@ A repeated GPU timestamp replaces the retained raw row and its hourly contributi
 in one transaction. Busy counts retain the threshold used when that contribution
 was written. Expired samples cannot reenter the rollups: the database remembers
 the furthest raw-retention cutoff even after a restart or clock rollback.
+
 If the clock jumps forward by more than `retention_hours` and is then corrected,
-that cutoff lies in the future and every new GPU sample is refused. Host history
-and incidents continue. `persistence.lastError` reports `GPU history is paused
-until <cutoff>: its retention cutoff is ahead of the clock` until then, also
-after a restart. To resume at once, correct the clock, stop the service, back up
-the [history database](#installed-state-and-ownership), delete the stored
-cutoff, and start the service, which stores `now - retention_hours` again:
+that cutoff lies in the future and would refuse every new GPU sample. Mocop moves
+it back by itself to the end of the last hour that lost raw samples, at most one
+hour after the corrected time, and logs `GPU retention cutoff was ahead of the
+clock; moved from <old> to <new>`. Host history and incidents are not affected.
+
+The cutoff stays ahead of the clock when samples between now and the cutoff have
+expired already: the clock was set back, or it ran ahead for longer than
+`retention_hours`. `persistence.lastError` then reports `GPU history is paused
+until <cutoff>: its retention cutoff is ahead of the clock`, also after a
+restart. Correct the clock first; a clock that was set back needs nothing else.
+If the clock is right and the pause is too long, stop the service, back up the
+[history database](#installed-state-and-ownership), delete the stored cutoff, and
+start the service, which stores `now - retention_hours` again:
 
 ```bash
 systemctl --user stop mocop
@@ -166,6 +174,8 @@ python3 -c 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute("
 systemctl --user start mocop
 ```
 
+Do not reset it while the clock is behind the real time: hours that were already
+counted would then be counted twice in the reports.
 Samples stored with future timestamps stay until the retention expires them.
 Rejected GPU writes increase `droppedWrites`; a queue item with several expired
 points counts as one lost write. Accepted points in that item still commit.

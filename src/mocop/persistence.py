@@ -24,7 +24,11 @@ from .persistence_criteria import CriteriaCache
 from .persistence_gpu import gpu_cutoff, prune_gpu
 from .persistence_incidents import prune_incidents
 from .persistence_restore import LoadedTelemetry, restore_telemetry
-from .persistence_retention import bootstrap_gpu_retention, companion_tables
+from .persistence_retention import (
+    advance_gpu_cutoff,
+    bootstrap_gpu_retention,
+    companion_tables,
+)
 from .persistence_rollups import (
     ensure_rollups,
     load_report_inputs,
@@ -527,15 +531,15 @@ class SqliteTelemetryPersistence:
     def _gpu_boundary(self, connection: sqlite3.Connection, now: datetime) -> str:
         """The durable GPU cutoff, noting when it refuses every new sample.
 
-        The cutoff never moves back (ADR-0031). After a clock jumped forward
-        by more than the retention and was corrected, it lies in the future
-        until the clock reaches it or the operator resets it.
+        It only moves forward (ADR-0031), except that one left in the future by
+        a clock jump returns to the last expired hour (ADR-0036).
         """
-        boundary = gpu_cutoff(connection, self._retention_cutoff(now))
+        current = utc_iso(now)
+        boundary = advance_gpu_cutoff(connection, self._retention_cutoff(now), current)
         self._gpu_paused = (
             f"GPU history is paused until {boundary}: "
             "its retention cutoff is ahead of the clock"
-            if boundary > utc_iso(now)
+            if boundary > current
             else None
         )
         return boundary

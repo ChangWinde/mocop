@@ -107,7 +107,7 @@ interfaces without a runtime plugin registry.
 | `persistence_writes.py` | transactional record serialization |
 | `persistence_records.py` | immutable queue payloads, including incident state bundles |
 | `persistence_incident_state.py` | confirmed criterion snapshots under the store lock and coalesced SQLite updates |
-| `persistence_retention.py` | companion-table presence and atomic legacy GPU cutoff initialization, memory archiving, and expiry |
+| `persistence_retention.py` | companion-table presence, the GPU cutoff's release after a clock jump, and atomic legacy GPU cutoff initialization, memory archiving, and expiry |
 | `persistence_space.py` | bounded SQLite page reclaim and startup rebuilding |
 | `notifications.py` | webhook endpoint validation, deduplication, throttling, pairing, and retry policy |
 | `webhook_transport.py` | one bounded HTTPS delivery attempt: pinned DNS, SSRF guards, response bound |
@@ -280,6 +280,8 @@ in [Operations](OPERATIONS.md#history-continuity-and-durability).
 metadata and compatibility choice.
 [ADR-0032](adr/0032-incident-criteria-and-expiry-order.md) extends it for
 criterion-only updates and atomic expiry ordering.
+[ADR-0036](adr/0036-release-gpu-cutoff-after-clock-jump.md) releases a GPU
+retention cutoff that a corrected clock jump left in the future.
 
 Without persistence, active conditions are rebuilt from live post-start probes,
 and a durable generation-bound action gets one startup rebinding opportunity for

@@ -20,12 +20,14 @@ from mocop.models import ProbeResult
 from mocop.persistence import SqliteTelemetryPersistence, _Flush
 from mocop.persistence_gpu import write_gpu_points
 from mocop.persistence_records import _GpuTelemetryWrite, _HistoryWrite
+from mocop.persistence_retention import advance_gpu_cutoff
 from mocop.persistence_rollups import (
     ROLLUP_RETENTION_HOURS,
     ROLLUP_STATEMENTS,
     ensure_rollups,
     prune_rollups,
 )
+from mocop.persistence_schema import COMPANION_TABLE_STATEMENTS
 
 from .test_incidents import gpu, system
 from .test_persistence import (
@@ -752,43 +754,174 @@ class PersistenceRegressionTests(unittest.TestCase):
         self.assertEqual(upgraded, columns)
         self.assertEqual(rows, [row])
 
-    def test_cutoff_ahead_of_the_clock_is_reported_until_it_is_reset(self) -> None:
-        # A clock that jumped forward past the retention leaves the durable GPU
-        # cutoff in the future, so every sample is refused after the clock is
-        # corrected. Status must say so, also between GPU writes and after a
-        # restart, and the documented reset must end it.
-        jumped = self.now + timedelta(days=2)
-        cutoff = utc_text(jumped - timedelta(hours=1))
+    def write_gpu_at(
+        self, store: SqliteTelemetryPersistence, moment: datetime, *, clock: mock.Mock
+    ) -> bool:
+        """Record a sample at ``moment`` after the minute's prune at that time."""
+        self.prune_at(store, moment)
+        clock.now.return_value = moment
+        store.record_gpu_telemetry("gpu-01", (gpu_point(utc_text(moment), 50),), ())
+        return store.flush()
+
+    def hour_counts(self) -> dict[str, int]:
+        with closing(sqlite3.connect(self.path)) as connection:
+            return dict(connection.execute("SELECT hour, samples FROM gpu_hourly"))
+
+    def test_gpu_history_resumes_after_a_corrected_forward_jump(self) -> None:
+        # The jump left the durable cutoff in the future and refused every
+        # sample until the clock reached it. It returns to the end of the last
+        # expired hour without a restart, and a late copy of an expired sample
+        # is still refused.
+        noon = datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc)
+        jumped, corrected = noon + timedelta(days=2), noon + timedelta(minutes=45)
+        counts = {
+            "2026-01-01T12:00:00Z": 1,
+            "2026-01-01T13:00:00Z": 1,
+            "2026-01-03T12:00:00Z": 1,
+        }
+        with mock.patch("mocop.persistence.datetime") as clock:
+            clock.now.return_value = noon
+            store = self.store()
+            self.assertTrue(self.write_gpu_at(store, noon, clock=clock))
+            self.assertTrue(self.write_gpu_at(store, jumped, clock=clock))
+            with self.assertLogs("mocop.persistence_retention", "WARNING") as logs:
+                self.assertTrue(self.write_gpu_at(store, corrected, clock=clock))
+            self.assertIn(
+                "from 2026-01-03T11:20:00Z to 2026-01-01T13:00:00Z", logs.output[0]
+            )
+            status = store.status()
+            self.assertEqual((status["healthy"], status["droppedWrites"]), (True, 0))
+            self.assertEqual(self.hour_counts(), counts)
+
+            late = (gpu_point(utc_text(noon), 50),)
+            store.record_gpu_telemetry("gpu-01", late, ())
+            self.assertFalse(store.flush())
+            self.assertEqual(self.hour_counts(), counts)
+
+    def test_a_jump_shorter_than_the_prune_interval_loses_nothing(self) -> None:
+        # No raw row expired yet, so a repeated sample replaces its own row.
+        noon = datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc)
+        with mock.patch("mocop.persistence.datetime") as clock:
+            clock.now.return_value = noon
+            store = self.store()
+            for moment in (noon, noon + timedelta(days=2), noon):
+                clock.now.return_value = moment
+                point = gpu_point(utc_text(moment), 50)
+                store.record_gpu_telemetry("gpu-01", (point,), ())
+                self.assertTrue(store.flush())
+        self.assertEqual(
+            self.hour_counts(),
+            {"2026-01-01T12:00:00Z": 1, "2026-01-03T12:00:00Z": 1},
+        )
+
+    def test_gpu_history_resumes_at_startup_after_a_forward_jump(self) -> None:
+        noon = datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc)
+        with mock.patch("mocop.persistence.datetime") as clock:
+            clock.now.return_value = noon + timedelta(days=2)
+            self.store().close()
+            clock.now.return_value = noon
+            store = self.store()
+            self.assertIsNone(store.status()["lastError"])
+            self.assertTrue(self.write_gpu_at(store, noon, clock=clock))
+
+    def test_a_jump_corrected_within_the_hour_pauses_until_its_end(self) -> None:
+        # The expired raw rows of the jump's own hour no longer tell which
+        # samples it counted, so the rest of that hour stays refused.
+        noon = datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc)
+        with mock.patch("mocop.persistence.datetime") as clock:
+            clock.now.return_value = noon
+            store = self.store()
+            self.assertTrue(self.write_gpu_at(store, noon, clock=clock))
+            self.write_gpu_at(store, noon + timedelta(days=2), clock=clock)
+            self.assertFalse(
+                self.write_gpu_at(store, noon + timedelta(minutes=10), clock=clock)
+            )
+            self.assertEqual(
+                store.status()["lastError"],
+                "GPU history is paused until 2026-01-01T13:00:00Z: "
+                "its retention cutoff is ahead of the clock",
+            )
+            self.assertTrue(
+                self.write_gpu_at(store, noon + timedelta(minutes=40), clock=clock)
+            )
+            self.assertIsNone(store.status()["lastError"])
+
+    def test_a_clock_set_back_never_counts_an_hour_twice(self) -> None:
+        # The hours up to the cutoff were counted before their raw rows
+        # expired; a clock that repeats them must not add to them.
+        noon = datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc)
+        with mock.patch("mocop.persistence.datetime") as clock:
+            clock.now.return_value = noon
+            store = self.store()
+            for minutes in (0, 60, 110, 120, 180):
+                moment = noon + timedelta(minutes=minutes)
+                self.assertTrue(self.write_gpu_at(store, moment, clock=clock))
+            counts = self.hour_counts()
+            self.assertEqual(sum(counts.values()), 5)
+            clock.now.return_value = noon + timedelta(minutes=10)
+            store.close()
+            store = self.store()
+            for minutes in (10, 70):
+                moment = noon + timedelta(minutes=minutes)
+                self.assertFalse(self.write_gpu_at(store, moment, clock=clock))
+            self.assertEqual(self.hour_counts(), counts)
+            self.assertEqual(
+                store.status()["lastError"],
+                "GPU history is paused until 2026-01-01T14:20:00Z: "
+                "its retention cutoff is ahead of the clock",
+            )
+
+    def test_cutoff_behind_expired_hours_is_reported_until_it_is_reset(self) -> None:
+        # The jumped clock ran longer than the retention, so hours between now
+        # and the cutoff hold expired samples and the cutoff stays after them.
+        # Status must say so, also between GPU writes and after a restart, and
+        # the documented reset must end it.
+        noon = datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc)
+        jumped = noon + timedelta(days=2)
+        paused = (
+            "GPU history is paused until 2026-01-03T13:00:00Z: "
+            "its retention cutoff is ahead of the clock"
+        )
         with mock.patch("mocop.persistence.datetime") as clock:
             clock.now.return_value = jumped
             store = self.store()
-            store.record_gpu_telemetry("gpu-01", (gpu_point(utc_text(jumped), 50),), ())
-            self.assertTrue(store.flush())
+            for moment in (jumped, jumped + timedelta(hours=2)):
+                self.assertTrue(self.write_gpu_at(store, moment, clock=clock))
             store.close()
 
-        paused = (
-            f"GPU history is paused until {cutoff}: "
-            "its retention cutoff is ahead of the clock"
-        )
-        sample = gpu_point(utc_text(self.now), 90)
-        store = self.store()
-        self.assertEqual(store.status()["lastError"], paused)
-        store.record_gpu_telemetry("gpu-01", (sample,), ())
-        self.assertFalse(store.flush())
-        store.record_history("gpu-01", history_point(utc_text(self.now), 10))
-        self.assertTrue(store.flush())
-        status = store.status()
-        self.assertEqual((status["healthy"], status["lastError"]), (False, paused))
-        self.assertEqual(status["droppedWrites"], 1)
-        store.close()
+            clock.now.return_value = noon
+            store = self.store()
+            self.assertEqual(store.status()["lastError"], paused)
+            self.assertFalse(self.write_gpu_at(store, noon, clock=clock))
+            store.record_history("gpu-01", history_point(utc_text(noon), 10))
+            self.assertTrue(store.flush())
+            status = store.status()
+            self.assertEqual((status["healthy"], status["lastError"]), (False, paused))
+            self.assertEqual(status["droppedWrites"], 1)
+            store.close()
 
-        with closing(sqlite3.connect(self.path)) as connection, connection:
-            connection.execute("DELETE FROM gpu_retention")
-        store = self.store()
-        self.assertIsNone(store.status()["lastError"])
-        store.record_gpu_telemetry("gpu-01", (sample,), ())
-        self.assertTrue(store.flush())
-        self.assertIn(sample, store.load(20, 20).gpu_history[("gpu-01", "GPU-1")])
+            with closing(sqlite3.connect(self.path)) as connection, connection:
+                connection.execute("DELETE FROM gpu_retention")
+            store = self.store()
+            self.assertIsNone(store.status()["lastError"])
+            self.assertTrue(self.write_gpu_at(store, noon, clock=clock))
+            self.assertEqual(self.hour_counts()["2026-01-01T12:00:00Z"], 1)
+
+    def test_cutoff_stays_after_an_unreadable_expired_hour(self) -> None:
+        # Such an hour does not prove where the recorded samples end.
+        cutoff, floor = "2026-01-03T11:20:00Z", "2026-01-01T11:20:00Z"
+        now = "2026-01-01T12:20:00Z"
+        with closing(sqlite3.connect(":memory:")) as connection:
+            for statement in COMPANION_TABLE_STATEMENTS:
+                connection.execute(statement)
+            connection.execute("INSERT INTO gpu_retention VALUES (1, ?)", (cutoff,))
+            connection.execute(
+                "INSERT INTO gpu_retired_memory VALUES "
+                "('gpu-01', 'GPU-1', '2026-01-02Tnoon', 8192)"
+            )
+            self.assertEqual(advance_gpu_cutoff(connection, floor, now), cutoff)
+            connection.execute("DELETE FROM gpu_retired_memory")
+            self.assertEqual(advance_gpu_cutoff(connection, floor, now), floor)
 
     def test_small_clock_corrections_are_not_reported(self) -> None:
         # Within the retention the cutoff only shortens the window; samples

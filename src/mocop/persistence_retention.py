@@ -1,7 +1,8 @@
-"""Bootstrap legacy GPU expiry without losing its durable cutoff."""
+"""Exceptional moves of the durable GPU cutoff: legacy bootstrap and clock jumps."""
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 
 from .persistence_gpu import gpu_cutoff, prune_gpu
@@ -51,3 +52,34 @@ def bootstrap_gpu_retention(
         raise
     else:
         connection.execute("RELEASE gpu_retention_bootstrap")
+
+
+def advance_gpu_cutoff(connection: sqlite3.Connection, floor: str, now: str) -> str:
+    """Advance the durable cutoff to ``floor``, or return one ahead of ``now``.
+
+    A forward clock jump leaves the cutoff in the future once the clock is
+    corrected. The archive names every hour a raw sample expired from, so the
+    samples recorded after the last such hour still have their raw rows: one
+    that repeats replaces its row instead of counting twice, and the cutoff can
+    return there. After a clock that was set back, the expired hours reach the
+    cutoff and it stays.
+    """
+    cutoff = gpu_cutoff(connection, floor)
+    if cutoff <= now:
+        return cutoff
+    expired, expired_until = connection.execute(
+        "SELECT max(hour), strftime('%Y-%m-%dT%H:00:00Z', max(hour), '+1 hour') "
+        "FROM gpu_retired_memory WHERE hour < ?",
+        (cutoff,),
+    ).fetchone()
+    # An hour that does not parse proves nothing: keep the cutoff.
+    released = floor if expired is None else max(floor, expired_until or cutoff)
+    if released >= cutoff:
+        return cutoff
+    connection.execute("UPDATE gpu_retention SET cutoff = ?", (released,))
+    logging.getLogger(__name__).warning(
+        "GPU retention cutoff was ahead of the clock; moved from %s to %s",
+        cutoff,
+        released,
+    )
+    return released
