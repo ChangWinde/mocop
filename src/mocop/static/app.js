@@ -152,7 +152,6 @@ const commandPalette = globalThis.MocopCommandPalette.create();
 
 const view = {
   dashboardStarted: false,
-  connectStarted: false,
   snapshotFailureStreak: 0,
   snapshot: null,
   topology: null,
@@ -4827,7 +4826,7 @@ async function fetchSnapshot() {
       // A page that loaded while the service was restarting recovers here:
       // establish the missing stream once and correct the stuck offline
       // badge, since the polling success path never reported liveness.
-      if (view.dashboardStarted && !view.connectStarted) connect();
+      if (view.dashboardStarted) connect();
       if (view.transportKind === "offline") setConnection("delayed", "轮询同步");
       if (!acceptSnapshot(snapshot)) return true;
       view.lastEventAt = Date.now();
@@ -4946,54 +4945,42 @@ function acceptStreamFrame(frame, markLive) {
   }
 }
 
-async function connectAuthenticatedStream() {
-  let failures = 0;
-  while (view.dashboardStarted) {
-    try {
-      // A stream silent past the idle limit is aborted and rejects here.
-      await globalThis.MocopEventStream.read({
-        request: (signal) =>
-          fetch("/api/events", { headers: { Accept: "text/event-stream" }, signal }),
-        appendChunk: appendStreamChunk,
-        active: () => view.dashboardStarted,
-        onOpen: () => {
-          failures = 0;
-          setConnection("live", "实时连接");
-          // A healthy stream is as good as a successful poll: clear the failure
-          // streak so a later brief drop does not inherit a stale backoff.
-          view.snapshotFailureStreak = 0;
-        },
-        onFrame: (frame) => acceptStreamFrame(frame, () => setConnection("live", "实时连接")),
-      });
-    } catch (_error) {
-      failures += 1;
-      const reachable = await fetchSnapshot();
-      if (view.authenticationFailed) {
-        // A future re-authentication must be able to establish a new stream.
-        view.connectStarted = false;
-        return;
-      }
-      setConnection(
-        reachable ? "delayed" : "offline",
-        reachable ? "轮询同步" : "服务不可达",
-      );
-    }
-    // Refused streams back off on their own; downtime also uses the shared
-    // snapshot backoff so an unreachable service is not hammered.
-    const delay = globalThis.MocopEventStream.reconnectDelayMs(failures);
-    if (view.dashboardStarted) await wait(Math.max(delay, snapshotBackoffMs()));
-  }
-}
+// Live data is wanted while the page can be seen. An armed capacity watch
+// keeps it in a background tab, where its notification is the whole point.
+const liveDataWanted = () => !document.hidden || view.capacityWatch != null;
+
+const liveConnection = globalThis.MocopLiveConnection.create({
+  active: () => view.dashboardStarted,
+  wanted: liveDataWanted,
+  backoffMs: snapshotBackoffMs,
+  read: ({ signal, onOpen }) => globalThis.MocopEventStream.read({
+    request: (streamSignal) =>
+      fetch("/api/events", { headers: { Accept: "text/event-stream" }, signal: streamSignal }),
+    appendChunk: appendStreamChunk,
+    signal,
+    onOpen: () => {
+      onOpen();
+      setConnection("live", "实时连接");
+      // A healthy stream is as good as a successful poll: clear the failure
+      // streak so a later brief drop does not inherit a stale backoff.
+      view.snapshotFailureStreak = 0;
+    },
+    onFrame: (frame) => acceptStreamFrame(frame, () => setConnection("live", "实时连接")),
+  }),
+  onLost: async () => {
+    const reachable = await fetchSnapshot();
+    if (view.authenticationFailed) return;
+    if (reachable) setConnection("delayed", "轮询同步");
+    else setConnection("offline", "服务不可达");
+  },
+});
 
 function connect() {
-  if (view.connectStarted) return;
-  view.connectStarted = true;
-  connectAuthenticatedStream();
   // Polling a reader route only starts once this document is authenticated,
   // which the accepted snapshot that led here proves. Starting the pill here
   // rather than in startDashboard also covers the recovery path, where the
   // first snapshot only arrives through the polling fallback.
-  updatePill.start();
+  if (liveConnection.start()) updatePill.start();
 }
 
 document.querySelectorAll(".filter").forEach((button) => {
@@ -5654,6 +5641,13 @@ elements.groupToggle.addEventListener("click", () => {
   updateGroupToggle();
 });
 
+document.addEventListener("visibilitychange", () => {
+  // The new stream starts with a snapshot, so the time spent in the background
+  // must not count as a silent stream and trigger a second one.
+  if (!document.hidden) view.lastEventAt = Date.now();
+  liveConnection.refresh();
+});
+
 setInterval(() => {
   if (!view.dashboardStarted) return;
   if (!document.hidden) {
@@ -5665,6 +5659,11 @@ setInterval(() => {
     }
     refreshRelativeTimes();
     renderConnectionStatus();
+  }
+  if (!liveDataWanted()) {
+    // Nobody looks, or another tab just stopped the watch: no polling either.
+    liveConnection.refresh();
+    return;
   }
   const elapsed = Date.now() - view.lastEventAt;
   const fallbackAfter = Math.max(2000, numeric(view.snapshot?.pollIntervalSeconds, 5) * 1000);
@@ -5692,6 +5691,7 @@ const requestDashboardAuthentication = dashboardAuthentication.bindPrompt({
   onRequired: () => {
     view.authenticationFailed = true;
     view.dashboardStarted = false;
+    liveConnection.refresh();
     setConnection("offline", "需要访问令牌");
   },
 });

@@ -47,6 +47,11 @@ Three cooperating changes:
   dialog shows it as an observed runtime lower bound whenever the true start time
   is unavailable, and it resets honestly on service restart.
 
+> **Update (2026-12-13):** a dashboard whose page is hidden is not a viewer. It
+> closes its event stream and stops polling until it is shown again, because tabs
+> left open in the background kept the attended cadence around the clock. An armed
+> capacity watch keeps the stream, since its notification is for a hidden page.
+
 ## Impact
 
 - An unwatched busy host drops from 16 to about 12.25 NVIDIA commands per minute

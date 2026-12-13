@@ -29,7 +29,9 @@ re-run of the runtime profile against the current tree.
   A read is "marked" exactly when it carries the `X-Monitor-Request: dashboard`
   header, and a connected `/api/events` stream marks presence on every wake, so
   non-viewer automation must not send that header or it silently pins the fleet to
-  the attended cadence.
+  the attended cadence. A dashboard in a background tab or a minimized window closes
+  its stream and stops polling, so it does not count either, unless a capacity
+  watch is armed in it.
   At the defaults this cuts a watched-nobody busy host from 16 to about 12.25 NVIDIA
   commands per minute; the first returning viewer forces a catch-up process sample
   on the next core cycle, and core telemetry, trends, and incidents never change

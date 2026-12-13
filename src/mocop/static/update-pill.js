@@ -11,7 +11,12 @@
   const BUSY_POLL_MS = 2_000;
   const RESTART_TIMEOUT_MS = 90_000;
 
-  function create({ button, request, reload = () => window.location.reload() }) {
+  function create({
+    button,
+    request,
+    unattended = () => document.hidden,
+    reload = () => window.location.reload(),
+  }) {
     if (!button || typeof request !== "function") {
       throw new TypeError("update pill requires a button and a request function");
     }
@@ -46,7 +51,14 @@
       button.disabled = disabled;
     }
 
+    const busy = () => awaitingRestart
+      || status?.state === "updating"
+      || status?.state === "restarting";
+
     async function poll() {
+      // Every read counts as a viewer. A page nobody sees skips the idle ones
+      // and still follows an update that its user started.
+      if (status && !busy() && unattended()) return schedule();
       try {
         const response = await request("/api/update", { cache: "no-store" });
         if (response.ok) status = await response.json();
@@ -63,10 +75,7 @@
 
     function schedule() {
       if (timer !== null) clearTimeout(timer);
-      const busy = awaitingRestart
-        || status?.state === "updating"
-        || status?.state === "restarting";
-      timer = setTimeout(poll, busy ? BUSY_POLL_MS : IDLE_POLL_MS);
+      timer = setTimeout(poll, busy() ? BUSY_POLL_MS : IDLE_POLL_MS);
     }
 
     // The old process acknowledged the restart; the page reloads once the

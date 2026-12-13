@@ -145,4 +145,48 @@ function makeRequest(handlers) {
   pill.stop();
 }
 
+{
+  // A page nobody sees reads the status once and then skips the idle polls,
+  // because each read counts as a viewer. It still follows a running update.
+  const timers = [];
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delayMs) => timers.push({ callback, delayMs });
+  try {
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    let hidden = true;
+    let state = "idle";
+    const { request, calls } = makeRequest({
+      "GET /api/update": () => ({
+        mode: "self-update", currentVersion: "1.0.0", latestVersion: "1.0.0",
+        updateAvailable: false, state, detail: null,
+      }),
+    });
+    const button = new FakeButton();
+    const pill = globalThis.MocopUpdatePill.create({
+      button, request, reload: () => {}, unattended: () => hidden,
+    });
+    const elapse = async () => {
+      const { callback, delayMs } = timers.pop();
+      callback();
+      await settle();
+      return delayMs;
+    };
+    pill.start();
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.equal(await elapse(), 60_000);
+    assert.equal(await elapse(), 60_000);
+    assert.equal(calls.length, 1);
+    hidden = false;
+    state = "updating";
+    await elapse();
+    assert.equal(calls.length, 2);
+    hidden = true;
+    assert.equal(await elapse(), 2_000);
+    assert.equal(calls.length, 3);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+}
+
 console.log("update pill contract passed");

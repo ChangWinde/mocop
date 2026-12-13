@@ -51,6 +51,7 @@ function streamingServer({ status = 200 } = {}) {
   return server;
 }
 
+const unused = new AbortController().signal;
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 // The idle limit outlasts two heartbeats (15 s each) plus the server's poll.
@@ -71,6 +72,7 @@ assert.ok(IDLE_TIMEOUT_MS > 30_000 && IDLE_TIMEOUT_MS <= 60_000);
       opened += 1;
     },
     onFrame: (frame) => frames.push(frame),
+    signal: unused,
     schedule: clock.schedule,
     cancel: clock.cancel,
   });
@@ -107,6 +109,7 @@ assert.ok(IDLE_TIMEOUT_MS > 30_000 && IDLE_TIMEOUT_MS <= 60_000);
     appendChunk: appendStreamChunk,
     onOpen: () => assert.fail("a request without headers never opens"),
     onFrame: () => assert.fail("a request without headers has no frames"),
+    signal: unused,
     schedule: clock.schedule,
     cancel: clock.cancel,
   });
@@ -128,6 +131,7 @@ assert.ok(IDLE_TIMEOUT_MS > 30_000 && IDLE_TIMEOUT_MS <= 60_000);
       appendChunk: appendStreamChunk,
       onOpen: () => assert.fail("a refused stream never opens"),
       onFrame: () => assert.fail("a refused stream has no frames"),
+      signal: unused,
       schedule: clock.schedule,
       cancel: clock.cancel,
     }),
@@ -146,6 +150,7 @@ assert.ok(IDLE_TIMEOUT_MS > 30_000 && IDLE_TIMEOUT_MS <= 60_000);
     appendChunk: appendStreamChunk,
     onOpen: () => {},
     onFrame: (frame) => frames.push(frame),
+    signal: unused,
     schedule: clock.schedule,
     cancel: clock.cancel,
   });
@@ -158,37 +163,25 @@ assert.ok(IDLE_TIMEOUT_MS > 30_000 && IDLE_TIMEOUT_MS <= 60_000);
 }
 
 {
-  // A dashboard that stops (re-authentication required) releases the
-  // connection after the next read instead of holding it open.
-  const clock = fakeClock();
+  // The caller ends a read that is waiting for bytes, for example when the
+  // page is hidden or must authenticate again; the connection is released.
   const server = streamingServer();
-  let active = true;
+  const clock = fakeClock();
+  const given = new AbortController();
   const reading = read({
     request: server.request,
     appendChunk: appendStreamChunk,
     onOpen: () => {},
-    onFrame: () => {
-      active = false;
-    },
-    active: () => active,
+    onFrame: () => {},
+    signal: given.signal,
     schedule: clock.schedule,
     cancel: clock.cancel,
   });
   await settle();
-  server.send("event: heartbeat\ndata: {}\n\n");
-  await reading;
+  given.abort();
+  await assert.rejects(reading, { name: "AbortError" });
   assert.equal(server.signal.aborted, true);
   assert.deepEqual(clock.pending(), []);
-}
-
-{
-  // A refused or failed stream backs off to 30 s; a stream that ended
-  // normally (no failure) reconnects after the 1.2 s floor.
-  const { reconnectDelayMs } = globalThis.MocopEventStream;
-  assert.deepEqual(
-    [0, 1, 2, 3, 4, 5, 6, 7, 1_000].map(reconnectDelayMs),
-    [1_200, 1_200, 2_400, 4_800, 9_600, 19_200, 30_000, 30_000, 30_000],
-  );
 }
 
 console.log("event-stream tests passed");

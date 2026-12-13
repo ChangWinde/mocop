@@ -66,6 +66,11 @@ All notable changes are documented here. This project follows Semantic Versionin
   compresses the stream with gzip when the client accepts it. An open dashboard
   took 2,266 KB per minute on a deployment with eight monitored hosts; replaying
   the same revisions now takes 13 KB. The events keep their format.
+- A dashboard in a background tab or a minimized window closes its event stream
+  and stops polling. It received every snapshot and kept the probes on the
+  viewer cadence as long as the tab existed. It has live data again as soon as
+  it is shown. An armed capacity watch keeps the stream, so its notification
+  still arrives.
 
 ### Fixed
 
