@@ -692,6 +692,24 @@ def _host_groups(
     return tuple(host_groups)
 
 
+def unused_group_overrides(data: dict[str, Any]) -> tuple[str, ...]:
+    """Group overrides of a raw document that no ``host_groups`` entry names.
+
+    ``_incident_overrides`` refuses them, so an edit that removes a group's
+    last host must drop them. Group names compare stripped, and the groups of
+    discovered hosts count.
+    """
+    overrides = data.get("incident_overrides")
+    groups = data.get("host_groups", {})
+    if not isinstance(overrides, dict) or not isinstance(groups, dict):
+        return ()
+    used = {group.strip() for group in groups.values() if isinstance(group, str)}
+    scoped = overrides.get("groups")
+    if not isinstance(scoped, dict):
+        return ()
+    return tuple(group for group in scoped if group not in used)
+
+
 def _incident_overrides(
     data: dict[str, Any],
     hosts: tuple[str, ...],
@@ -714,39 +732,22 @@ def _incident_overrides(
     for alias, raw_override in raw_host_overrides.items():
         if not isinstance(alias, str) or not is_safe_alias(alias):
             raise ConfigError("incident_overrides.hosts keys must be safe aliases")
+        label = f"incident_overrides.hosts.{alias}"
         if alias not in hosts or alias in excludes:
-            raise ConfigError(
-                f"incident_overrides.hosts.{alias} must reference an active host"
-            )
-        host_incident_overrides.append(
-            (
-                alias,
-                _incident_scope_override(
-                    raw_override, f"incident_overrides.hosts.{alias}"
-                ),
-            )
-        )
+            raise ConfigError(f"{label} must reference an active host")
+        override = _incident_scope_override(raw_override, label)
+        host_incident_overrides.append((alias, override))
     group_incident_overrides: list[tuple[str, IncidentScopeOverrideConfig]] = []
     raw_group_overrides = raw_incident_overrides.get("groups", {})
     if not isinstance(raw_group_overrides, dict) or len(raw_group_overrides) > 256:
         raise ConfigError("incident_overrides.groups must be a bounded JSON object")
     configured_groups = {group for _, group in host_groups}
     for group, raw_override in raw_group_overrides.items():
-        if (
-            not is_valid_host_group(group, required=True)
-            or group not in configured_groups
-        ):
-            raise ConfigError(
-                f"incident_overrides.groups.{group} must reference a configured group"
-            )
-        group_incident_overrides.append(
-            (
-                group.strip(),
-                _incident_scope_override(
-                    raw_override, f"incident_overrides.groups.{group}"
-                ),
-            )
-        )
+        label = f"incident_overrides.groups.{group}"
+        if group not in configured_groups:
+            raise ConfigError(f"{label} must reference a configured group")
+        override = _incident_scope_override(raw_override, label)
+        group_incident_overrides.append((group, override))
     return tuple(host_incident_overrides), tuple(group_incident_overrides)
 
 
@@ -975,11 +976,7 @@ def load_private_config(path: Path | str) -> MonitorConfig:
     symlink components. Validation and parsing use those same descriptors so
     an attacker cannot exchange the checked file before it is read.
     """
-    try:
-        config_path = Path(os.path.abspath(Path(path).expanduser()))
-    except (RuntimeError, UnicodeError, OSError) as exc:
-        raise ConfigError("managed config path is invalid") from exc
-    return parse_config(_read_private_config_path(config_path), config_path)
+    return load_private_config_document(path)[1]
 
 
 def load_private_config_document(

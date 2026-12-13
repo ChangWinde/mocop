@@ -290,7 +290,6 @@ class ProbeTests(unittest.TestCase):
                             max_output_bytes=65_536,
                             environment=os.environ.copy(),
                             process_registry=registry,
-                            cancel_event=registry.cancelled,
                         )
                     self.assertLess(time.monotonic() - started, 3)
                     self.assertIsNotNone(
@@ -1490,8 +1489,9 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(context.exception.stderr, b"started\n")
 
     def test_bounded_process_cancels_active_child_promptly(self) -> None:
-        cancelled = threading.Event()
-        timer = threading.Timer(0.05, cancelled.set)
+        registry = _ActiveProcessRegistry()
+        self.addCleanup(registry.close)
+        timer = threading.Timer(0.05, registry.cancel)
         started = time.monotonic()
         timer.start()
         self.addCleanup(timer.cancel)
@@ -1503,10 +1503,34 @@ class ProbeTests(unittest.TestCase):
                 timeout_seconds=5,
                 max_output_bytes=65_536,
                 environment=os.environ.copy(),
-                cancel_event=cancelled,
+                process_registry=registry,
             )
 
         self.assertLess(time.monotonic() - started, 1)
+
+    def test_timeout_kills_a_descendant_that_keeps_the_pipes_open(self) -> None:
+        # The child exits at once, but a background process inherited its
+        # output pipes: the deadline must end that process too.
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _run_bounded_process(
+                    ["sh", "-c", f"sleep 30 & echo $! > {pid_file}"],
+                    input_text="",
+                    timeout_seconds=0.5,
+                    max_output_bytes=65_536,
+                    environment=os.environ.copy(),
+                )
+            descendant = int(pid_file.read_text(encoding="ascii"))
+        for _ in range(100):
+            try:
+                state = Path(f"/proc/{descendant}/stat").read_text().split()[2]
+            except FileNotFoundError:
+                return
+            if state == "Z":
+                return  # killed; waiting for init to collect it
+            time.sleep(0.02)
+        self.fail("the descendant outlived the deadline")
 
     @patch("mocop.probe_process._kill_process_group")
     def test_registry_cancellation_wakes_the_full_deadline_wait(self, _kill) -> None:
@@ -1532,7 +1556,6 @@ class ProbeTests(unittest.TestCase):
                 timeout_seconds=5,
                 max_output_bytes=65_536,
                 environment=os.environ.copy(),
-                cancel_event=registry.cancelled,
                 process_registry=registry,
             )
 

@@ -91,7 +91,7 @@ class CliTests(unittest.TestCase):
             raise OSError("test bind stop")
 
         with (
-            patch("mocop.__main__.MonitorHttpServer", side_effect=refuse_bind),
+            patch("mocop.monitor_command.MonitorHttpServer", side_effect=refuse_bind),
             redirect_stderr(io.StringIO()),
         ):
             self.assertEqual(main(["--config", str(config_path)]), 1)
@@ -133,7 +133,7 @@ class CliTests(unittest.TestCase):
 
         with (
             patch(
-                "mocop.__main__.OpenSshLinuxResourceProbe",
+                "mocop.monitor_command.OpenSshLinuxResourceProbe",
                 lambda: _ScriptedProbe({"gpu-2": "unreachable"}),
             ),
             redirect_stdout(stdout),
@@ -152,7 +152,7 @@ class CliTests(unittest.TestCase):
 
         with (
             patch(
-                "mocop.__main__.OpenSshLinuxResourceProbe",
+                "mocop.monitor_command.OpenSshLinuxResourceProbe",
                 lambda: _ScriptedProbe({}),
             ),
             redirect_stdout(stdout),

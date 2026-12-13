@@ -65,6 +65,10 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- `mocop deploy` keeps the overrides of a group whose name is padded in
+  `host_groups`, and a dashboard edit keeps the overrides of a host whose
+  alias is padded in `hosts`. The loader strips both; the cleanup compared
+  them as written and deleted valid overrides.
 - A crash while `mocop init`, `mocop deploy`, or `mocop service install`
   writes the configuration or access token no longer blocks the next run.
   They wrote the final path in place, so an interrupted write left a partial

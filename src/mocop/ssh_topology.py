@@ -6,13 +6,15 @@ import re
 import shlex
 import socket
 import subprocess
-from collections import Counter
+from collections import Counter, deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Protocol, TypeGuard
 
 from . import probe
 from .config import (
+    HOST_GROUP_MAX_LENGTH,
     TOPOLOGY_MAX_LINKS,
     ConnectionTopologyConfig,
     MonitorConfig,
@@ -394,123 +396,126 @@ class SshTopologyPlanner:
         resolution: SshRouteResolution,
     ) -> SshTopologyProjection:
         routes = resolution.route_map()
-        known_aliases = set(resolution.known_aliases)
-        warnings = list(resolution.warnings)
-        chain_cache: dict[str, tuple[str, ...]] = {}
-
-        def expanded_hops(alias: str) -> tuple[str, ...]:
-            if alias in chain_cache:
-                return chain_cache[alias]
-            # Walk the first-hop chain iteratively: an operator config may
-            # nest ProxyJump hundreds of levels deep, and a RecursionError
-            # would escape the collector's (OSError, ValueError) boundary
-            # and stop all monitoring instead of degrading one route.
-            stack: list[str] = []
-            seen: set[str] = set()
-            prefix: tuple[str, ...] = ()
-            cursor = alias
-            while True:
-                route = routes.get(cursor)
-                if route is None or not route.hops:
-                    chain_cache[cursor] = ()
-                    break
-                stack.append(cursor)
-                seen.add(cursor)
-                first = route.hops[0]
-                if first not in routes:
-                    break
-                if first in chain_cache:
-                    prefix = chain_cache[first]
-                    break
-                if first in seen:
-                    warnings.append(f"{first}: proxy route cycle ignored")
-                    break
-                cursor = first
-            # Unwind deepest-first: every level combines its own hops behind
-            # the child chain while excluding itself and the root, exactly
-            # like the recursive formulation this replaces.
-            for node in reversed(stack):
-                combined: list[str] = []
-                for hop in (*prefix, *routes[node].hops):
-                    if hop not in combined and hop not in {root, node}:
-                        combined.append(hop)
-                prefix = tuple(combined)
-                chain_cache[node] = prefix
-            return chain_cache[alias]
-
-        parent_by_node: dict[str, str] = {}
-        links: dict[tuple[str, str], TopologyLinkConfig] = {}
-        host_groups: dict[str, str] = {}
-        infrastructure: set[str] = set()
-        direct_group_candidates: dict[str, str] = {}
-        for host in sorted(hosts):
-            if host == root:
-                continue
-            hops = expanded_hops(host)
-            infrastructure.update(hops)
-            known_hops = [hop for hop in hops if hop in known_aliases]
-            if known_hops:
-                host_groups[host] = known_hops[-1][:48]
-            else:
-                candidate = _alias_group_candidate(host)
-                if candidate is not None:
-                    direct_group_candidates[host] = candidate
-            path = [root, *hops, host]
-            for source, target in zip(path, path[1:], strict=False):
-                if source == target:
-                    continue
-                previous_parent = parent_by_node.get(target)
-                if previous_parent is not None and previous_parent != source:
-                    warnings.append(
-                        f"{target}: ambiguous proxy parent {source} ignored"
-                    )
-                    continue
-                parent_by_node[target] = source
-                route = routes.get(target)
-                label = None
-                if route is not None and route.kind == "proxycommand":
-                    label = "ProxyCommand"
-                elif route is not None and route.opaque:
-                    label = "opaque ProxyJump"
-                links[(source, target)] = TopologyLinkConfig(
-                    source=source,
-                    target=target,
-                    transport="ssh",
-                    label=label,
-                )
-        candidate_counts = Counter(direct_group_candidates.values())
-        for host, candidate in direct_group_candidates.items():
-            if candidate_counts[candidate] >= 2:
-                host_groups[host] = candidate[:48]
-        ordered_links = tuple(
-            links[key] for key in sorted(links, key=lambda item: (item[0], item[1]))
-        )
-        if len(ordered_links) > TOPOLOGY_MAX_LINKS:
-            children: dict[str, list[TopologyLinkConfig]] = {}
-            for link in ordered_links:
-                children.setdefault(link.source, []).append(link)
-            retained: list[TopologyLinkConfig] = []
-            pending = [root]
-            while pending and len(retained) < TOPOLOGY_MAX_LINKS:
-                source = pending.pop(0)
-                for link in children.get(source, []):
-                    if len(retained) >= TOPOLOGY_MAX_LINKS:
-                        break
-                    retained.append(link)
-                    pending.append(link.target)
-            ordered_links = tuple(retained)
-            warnings.append(f"topology truncated to {TOPOLOGY_MAX_LINKS} display links")
-        topology = (
-            ConnectionTopologyConfig(root=root, links=ordered_links)
-            if ordered_links
-            else None
-        )
+        chains = _HopChains(root, routes)
+        paths = {host: chains.expand(host) for host in sorted(hosts) if host != root}
+        links, warnings = _display_links(root, paths, routes)
         return SshTopologyProjection(
-            topology=topology,
-            infrastructure_hosts=tuple(sorted(infrastructure)),
-            host_groups=tuple(sorted(host_groups.items())),
-            warnings=tuple(sorted(set(warnings))),
+            topology=ConnectionTopologyConfig(root=root, links=links)
+            if links
+            else None,
+            infrastructure_hosts=tuple(
+                sorted({hop for p in paths.values() for hop in p})
+            ),
+            host_groups=_inferred_groups(paths, set(resolution.known_aliases)),
+            warnings=tuple(sorted({*resolution.warnings, *chains.warnings, *warnings})),
         )
+
+
+class _HopChains:
+    """Full hop lists from the root, following ProxyJump through each hop."""
+
+    def __init__(self, root: str, routes: Mapping[str, SshRoute]) -> None:
+        self._root = root
+        self._routes = routes
+        self._chains: dict[str, tuple[str, ...]] = {}
+        self.warnings: list[str] = []
+
+    def expand(self, alias: str) -> tuple[str, ...]:
+        # Walk the first-hop chain iteratively: an operator config may nest
+        # ProxyJump hundreds of levels deep, and a RecursionError would escape
+        # the collector's (OSError, ValueError) boundary and stop all
+        # monitoring instead of degrading one route.
+        stack: list[str] = []
+        cursor = alias
+        while cursor not in self._chains:
+            route = self._routes.get(cursor)
+            if route is None or not route.hops:
+                self._chains[cursor] = ()
+                break
+            if cursor in stack:
+                self.warnings.append(f"{cursor}: proxy route cycle ignored")
+                break
+            stack.append(cursor)
+            cursor = route.hops[0]
+            if cursor not in self._routes:
+                break
+        # Unwind deepest-first: every level combines its own hops behind the
+        # child chain while excluding itself and the root.
+        prefix = self._chains.get(cursor, ())
+        for node in reversed(stack):
+            combined = dict.fromkeys((*prefix, *self._routes[node].hops))
+            prefix = tuple(hop for hop in combined if hop not in {self._root, node})
+            self._chains[node] = prefix
+        return self._chains[alias]
+
+
+def _display_links(
+    root: str, paths: Mapping[str, tuple[str, ...]], routes: Mapping[str, SshRoute]
+) -> tuple[tuple[TopologyLinkConfig, ...], list[str]]:
+    """Merge the host paths into one tree: the first parent of a node wins."""
+    warnings: list[str] = []
+    parents: dict[str, str] = {}
+    for host, hops in paths.items():
+        path = (root, *hops, host)
+        for source, target in zip(path, path[1:], strict=False):
+            if source != target and parents.setdefault(target, source) != source:
+                warnings.append(f"{target}: ambiguous proxy parent {source} ignored")
+    links = tuple(
+        TopologyLinkConfig(
+            source=source,
+            target=target,
+            transport="ssh",
+            label=_link_label(routes.get(target)),
+        )
+        for source, target in sorted(
+            (source, target) for target, source in parents.items()
+        )
+    )
+    if len(links) > TOPOLOGY_MAX_LINKS:
+        links = _nearest_links(root, links)
+        warnings.append(f"topology truncated to {TOPOLOGY_MAX_LINKS} display links")
+    return links, warnings
+
+
+def _link_label(route: SshRoute | None) -> str | None:
+    if route is not None and route.kind == "proxycommand":
+        return "ProxyCommand"
+    return "opaque ProxyJump" if route is not None and route.opaque else None
+
+
+def _nearest_links(
+    root: str, links: tuple[TopologyLinkConfig, ...]
+) -> tuple[TopologyLinkConfig, ...]:
+    """Keep the display bound by dropping the links farthest from the root."""
+    children: dict[str, list[TopologyLinkConfig]] = {}
+    for link in links:
+        children.setdefault(link.source, []).append(link)
+    retained: list[TopologyLinkConfig] = []
+    pending = deque([root])
+    while pending and len(retained) < TOPOLOGY_MAX_LINKS:
+        for link in children.get(pending.popleft(), []):
+            retained.append(link)
+            pending.append(link.target)
+    return tuple(retained[:TOPOLOGY_MAX_LINKS])
+
+
+def _inferred_groups(
+    paths: Mapping[str, tuple[str, ...]], known_aliases: set[str]
+) -> tuple[tuple[str, str], ...]:
+    """Group hosts by their nearest known jump host, else by a shared prefix."""
+    groups: dict[str, str] = {}
+    prefixes: dict[str, str] = {}
+    for host, hops in paths.items():
+        known_hops = [hop for hop in hops if hop in known_aliases]
+        if known_hops:
+            groups[host] = known_hops[-1][:HOST_GROUP_MAX_LENGTH]
+        elif (prefix := _alias_group_candidate(host)) is not None:
+            prefixes[host] = prefix
+    sizes = Counter(prefixes.values())
+    for host, prefix in prefixes.items():
+        if sizes[prefix] >= 2:
+            groups[host] = prefix[:HOST_GROUP_MAX_LENGTH]
+    return tuple(sorted(groups.items()))
 
 
 def default_topology_root(

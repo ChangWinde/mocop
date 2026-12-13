@@ -863,7 +863,6 @@ class OpenSshLinuxResourceProbe:
                 timeout_seconds=timeout_seconds,
                 max_output_bytes=config.max_output_bytes,
                 environment=self._environment,
-                cancel_event=self._processes.cancelled,
                 process_registry=self._processes,
             )
             if (
@@ -880,7 +879,6 @@ class OpenSshLinuxResourceProbe:
                         timeout_seconds=remaining,
                         max_output_bytes=config.max_output_bytes,
                         environment=self._environment,
-                        cancel_event=self._processes.cancelled,
                         process_registry=self._processes,
                     )
         except _ProcessCancelled:

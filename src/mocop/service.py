@@ -27,6 +27,7 @@ from .incident_types import IncidentEvent, IncidentPolicy
 from .incidents import IncidentTracker, ThresholdIncidentPolicy
 from .maintenance import MaintenanceWindowConfig
 from .models import (
+    GpuMetrics,
     GpuProcess,
     ProbeResult,
     ServerState,
@@ -39,12 +40,12 @@ from .notifications import DisabledNotificationSink, IncidentNotificationSink
 from .persistence_api import DisabledPersistence, TelemetryPersistence
 from .persistence_incident_state import persist_incidents
 from .persistence_restore import LoadedTelemetry
+from .process_samples import diff_transitions, observe_processes
 from .process_transitions import (
     close_restored_start,
     open_transitions,
     process_transition,
     reconcile_restored_processes,
-    same_process_instance,
 )
 from .service_scheduler import MonitorService as MonitorService
 from .telemetry_points import (
@@ -1078,225 +1079,135 @@ class StateStore:
         tuple[tuple[str, GpuHistoryPoint], ...],
         tuple[GpuProcessTransition, ...],
     ]:
-        captured_points: list[tuple[str, GpuHistoryPoint]] | None = (
-            [] if self._persistence_enabled else None
-        )
-        captured_transitions: list[GpuProcessTransition] | None = (
-            [] if self._persistence_enabled else None
-        )
-        observed_gpu_ids: set[str] = set()
-        initialized_gpu_ids = self._process_inventory_initialized.get(result.host)
-        if initialized_gpu_ids is None:
-            initialized_gpu_ids = set()
-            self._process_inventory_initialized[result.host] = initialized_gpu_ids
-        identities = self._gpu_identities.setdefault(result.host, {})
+        """Append one online sample to the GPU and process timelines.
+
+        Returns the points and transitions it added, for the history database.
+        """
+        host = result.host
+        points: list[tuple[str, GpuHistoryPoint]] = []
+        transitions: list[GpuProcessTransition] = []
+        initialized = self._process_inventory_initialized.setdefault(host, set())
+        identities = self._gpu_identities.setdefault(host, {})
+        observed: set[str] = set()
         for gpu in result.gpus:
             gpu_id = gpu.uuid or f"index:{gpu.index}"
-            key = (result.host, gpu_id)
-            observed_gpu_ids.add(gpu_id)
+            key = (host, gpu_id)
+            observed.add(gpu_id)
+            # Reinserting keeps the identities ordered by last observation.
             identities.pop(gpu_id, None)
             identities[gpu_id] = None
-            point = GpuHistoryPoint.create(
-                result.observed_at,
-                gpu.index,
-                gpu.utilization_gpu_pct,
-                gpu.memory_used_mib,
-                gpu.memory_total_mib,
-                gpu.temperature_c,
-                gpu.power_draw_w,
+            point, previous_observed_at = self._append_gpu_point_locked(
+                key, gpu, result.observed_at
             )
-            gpu_history = self._gpu_history.get(key)
-            previous_gpu_observed_at = (
-                gpu_history[-1].observed_at if gpu_history else None
-            )
-            if gpu_history is None:
-                gpu_history = deque(maxlen=self._history_points)
-                self._gpu_history[key] = gpu_history
-            gpu_history.append(point)
-            if captured_points is not None:
-                captured_points.append((gpu_id, point))
+            points.append((gpu_id, point))
             if not gpu.processes_sampled:
                 continue
             if not gpu.processes_available:
-                unavailable_transitions = self._close_unobservable_inventory_locked(
-                    key, gpu.index
-                )
-                if captured_transitions is not None:
-                    captured_transitions.extend(unavailable_transitions)
-                initialized_gpu_ids.discard(gpu_id)
+                transitions += self._close_unobservable_inventory_locked(key, gpu.index)
+                initialized.discard(gpu_id)
                 continue
-            self._process_last_observed_at[key] = result.observed_at
-            if not gpu.processes:
-                if gpu_id not in initialized_gpu_ids:
-                    initialized_gpu_ids.add(gpu_id)
-                    initial_transitions = (
-                        self._reconcile_initial_processes_locked(
-                            key,
-                            gpu.index,
-                            {},
-                            result.observed_at,
-                            previous_gpu_observed_at,
-                        )
-                        if key in self._process_reconciliation_pending
-                        else ()
-                    )
-                    self._process_reconciliation_pending.discard(key)
-                    if initial_transitions:
-                        event_history = self._process_events.setdefault(
-                            key, deque(maxlen=self._process_event_points)
-                        )
-                        event_history.extend(initial_transitions)
-                        if captured_transitions is not None:
-                            captured_transitions.extend(initial_transitions)
-                    continue
-                previous = self._active_gpu_processes.pop(key, None)
-                if not previous:
-                    continue
-                gpu_transitions: list[GpuProcessTransition] = [
-                    process_transition(
-                        result.observed_at,
-                        gpu_id,
-                        gpu.index,
-                        "stopped",
-                        previous[process_key],
-                    )
-                    for process_key in sorted(previous)
-                ]
-                event_history = self._process_events.setdefault(
-                    key, deque(maxlen=self._process_event_points)
-                )
-                event_history.extend(gpu_transitions)
-                if captured_transitions is not None:
-                    captured_transitions.extend(gpu_transitions)
-                continue
-            previous = self._active_gpu_processes.get(key, {})
-            # Carry the monitor-relative first-seen timestamp across samples
-            # and stamp newcomers, so operators get a runtime lower bound
-            # without any extra remote reads. A same-key process whose
-            # workload start time changed is a new instance behind a reused
-            # PID: it restarts the observation instead of inheriting it.
-            current: dict[tuple[int, str], GpuProcess] = {}
-            replaced_instances: set[tuple[int, str]] = set()
-            for process in gpu.processes:
-                process_key = (process.pid, process.name)
-                prior = previous.get(process_key)
-                if prior is not None and same_process_instance(prior, process):
-                    first_seen_at = prior.first_seen_at or result.observed_at
-                else:
-                    if prior is not None:
-                        replaced_instances.add(process_key)
-                    first_seen_at = result.observed_at
-                current[process_key] = replace(process, first_seen_at=first_seen_at)
-            if gpu_id not in initialized_gpu_ids:
-                self._active_gpu_processes[key] = current
-                initialized_gpu_ids.add(gpu_id)
-                if key in self._process_reconciliation_pending:
-                    initial_transitions = self._reconcile_initial_processes_locked(
-                        key,
-                        gpu.index,
-                        current,
-                        result.observed_at,
-                        previous_gpu_observed_at,
-                    )
-                    self._process_reconciliation_pending.discard(key)
-                else:
-                    initial_transitions = tuple(
-                        process_transition(
-                            result.observed_at,
-                            gpu_id,
-                            gpu.index,
-                            "started",
-                            current[process_key],
-                            visible=False,
-                        )
-                        for process_key in sorted(current)
-                    )
-                if initial_transitions:
-                    event_history = self._process_events.setdefault(
-                        key, deque(maxlen=self._process_event_points)
-                    )
-                    event_history.extend(initial_transitions)
-                    if captured_transitions is not None:
-                        captured_transitions.extend(initial_transitions)
-                continue
-            if not replaced_instances and current.keys() == previous.keys():
-                self._active_gpu_processes[key] = current
-                continue
-            gpu_transitions = []
-            for process_key in sorted(current.keys() - previous.keys()):
-                gpu_transitions.append(
-                    process_transition(
-                        result.observed_at,
-                        gpu_id,
-                        gpu.index,
-                        "started",
-                        current[process_key],
-                    )
-                )
-            for process_key in sorted(previous.keys() - current.keys()):
-                gpu_transitions.append(
-                    process_transition(
-                        result.observed_at,
-                        gpu_id,
-                        gpu.index,
-                        "stopped",
-                        previous[process_key],
-                    )
-                )
-            for process_key in sorted(replaced_instances):
-                gpu_transitions.append(
-                    process_transition(
-                        result.observed_at,
-                        gpu_id,
-                        gpu.index,
-                        "stopped",
-                        previous[process_key],
-                    )
-                )
-                gpu_transitions.append(
-                    process_transition(
-                        result.observed_at,
-                        gpu_id,
-                        gpu.index,
-                        "started",
-                        current[process_key],
-                    )
-                )
-            self._active_gpu_processes[key] = current
-            if gpu_transitions:
-                event_history = self._process_events.setdefault(
-                    key, deque(maxlen=self._process_event_points)
-                )
-                event_history.extend(gpu_transitions)
-                if captured_transitions is not None:
-                    captured_transitions.extend(gpu_transitions)
-        while len(identities) > _MAX_GPU_IDENTITIES_PER_HOST:
-            evicted_gpu_id = next(iter(identities))
-            del identities[evicted_gpu_id]
-            evicted_key = (result.host, evicted_gpu_id)
-            self._gpu_history.pop(evicted_key, None)
-            self._process_events.pop(evicted_key, None)
-            self._active_gpu_processes.pop(evicted_key, None)
-            self._process_last_observed_at.pop(evicted_key, None)
-            initialized_gpu_ids.discard(evicted_gpu_id)
-        for gpu_id in initialized_gpu_ids - observed_gpu_ids:
+            transitions += self._track_gpu_processes_locked(
+                key,
+                gpu,
+                result.observed_at,
+                first_sample=gpu_id not in initialized,
+                previous_gpu_observed_at=previous_observed_at,
+            )
+            initialized.add(gpu_id)
+        self._evict_gpu_identities_locked(host, identities, initialized)
+        for gpu_id in initialized - observed:
             # A device that vanished from an online host takes its process
             # table with it; the occupancy confirmed up to its last process
             # sample closes there, as it does when the process query fails.
-            closed = self._close_unobservable_inventory_locked((result.host, gpu_id))
-            if captured_transitions is not None:
-                captured_transitions.extend(closed)
-        restored_closed = self._close_restored_inventory_locked(
-            result.host, frozenset(observed_gpu_ids)
+            transitions += self._close_unobservable_inventory_locked((host, gpu_id))
+        transitions += self._close_restored_inventory_locked(host, frozenset(observed))
+        initialized.intersection_update(observed)
+        if not initialized:
+            self._process_inventory_initialized.pop(host, None)
+        return tuple(points), tuple(transitions)
+
+    def _append_gpu_point_locked(
+        self, key: tuple[str, str], gpu: GpuMetrics, observed_at: str
+    ) -> tuple[GpuHistoryPoint, str | None]:
+        """Record one reading; also return when the device was last sampled."""
+        point = GpuHistoryPoint.create(
+            observed_at,
+            gpu.index,
+            gpu.utilization_gpu_pct,
+            gpu.memory_used_mib,
+            gpu.memory_total_mib,
+            gpu.temperature_c,
+            gpu.power_draw_w,
         )
-        if captured_transitions is not None:
-            captured_transitions.extend(restored_closed)
-        initialized_gpu_ids.intersection_update(observed_gpu_ids)
-        if not initialized_gpu_ids:
-            self._process_inventory_initialized.pop(result.host, None)
-        if captured_points is None:
-            return (), ()
-        return tuple(captured_points), tuple(captured_transitions or ())
+        history = self._gpu_history.get(key)
+        if history is None:
+            history = self._gpu_history[key] = deque(maxlen=self._history_points)
+        previous_observed_at = history[-1].observed_at if history else None
+        history.append(point)
+        return point, previous_observed_at
+
+    def _track_gpu_processes_locked(
+        self,
+        key: tuple[str, str],
+        gpu: GpuMetrics,
+        observed_at: str,
+        *,
+        first_sample: bool,
+        previous_gpu_observed_at: str | None,
+    ) -> tuple[GpuProcessTransition, ...]:
+        """Replace one device's live process table and log what changed."""
+        self._process_last_observed_at[key] = observed_at
+        previous = self._active_gpu_processes.get(key, {})
+        current, replaced = observe_processes(previous, gpu.processes, observed_at)
+        if not first_sample:
+            transitions = diff_transitions(
+                previous, current, replaced, observed_at, key[1], gpu.index
+            )
+        elif key in self._process_reconciliation_pending:
+            self._process_reconciliation_pending.discard(key)
+            # Stamps restored first observations into ``current``.
+            transitions = self._reconcile_initial_processes_locked(
+                key, gpu.index, current, observed_at, previous_gpu_observed_at
+            )
+        else:
+            # Already running when the monitor first looked: they count as
+            # usage from here on but are not a change worth listing.
+            transitions = tuple(
+                process_transition(
+                    observed_at,
+                    key[1],
+                    gpu.index,
+                    "started",
+                    current[process_key],
+                    visible=False,
+                )
+                for process_key in sorted(current)
+            )
+        if current:
+            self._active_gpu_processes[key] = current
+        else:
+            self._active_gpu_processes.pop(key, None)
+        if transitions:
+            self._process_events.setdefault(
+                key, deque(maxlen=self._process_event_points)
+            ).extend(transitions)
+        return transitions
+
+    def _evict_gpu_identities_locked(
+        self, host: str, identities: dict[str, None], initialized: set[str]
+    ) -> None:
+        """Forget the devices of one host that were observed least recently."""
+        while len(identities) > _MAX_GPU_IDENTITIES_PER_HOST:
+            evicted = next(iter(identities))
+            del identities[evicted]
+            initialized.discard(evicted)
+            for table in (
+                self._gpu_history,
+                self._process_events,
+                self._active_gpu_processes,
+                self._process_last_observed_at,
+            ):
+                table.pop((host, evicted), None)
 
     def _invalidate_process_inventory_locked(
         self, host: str

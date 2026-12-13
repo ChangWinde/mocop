@@ -8,7 +8,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .api_manifest import DASHBOARD_DURATIONS, WRITE_SCHEMAS
 from .api_schema import BodyError, validate_body
@@ -21,7 +21,7 @@ from .config import (
     is_valid_incident_condition_key,
     is_valid_maintenance_reason,
 )
-from .config_loader import load_config, parse_config
+from .config_loader import load_config, parse_config, unused_group_overrides
 from .config_values import ConfigError, is_integer
 from .discovery import (
     HostDiscoverySnapshot,
@@ -227,40 +227,20 @@ class ConfigInventory:
         topology["links"] = retained
 
     @staticmethod
-    def _prune_incident_overrides(data: dict[str, object]) -> None:
+    def _prune_incident_overrides(data: dict[str, Any]) -> None:
         """Remove scoped overrides whose host or group no longer exists."""
         overrides = data.get("incident_overrides")
         if not isinstance(overrides, dict):
             return
-        configured_hosts = {
-            host for host in data.get("hosts", ()) if isinstance(host, str)
-        }
-        excluded_hosts = {
-            host for host in data.get("exclude_hosts", ()) if isinstance(host, str)
-        }
-        active_hosts = configured_hosts - excluded_hosts
-        host_overrides = overrides.get("hosts", {})
-        group_overrides = overrides.get("groups", {})
-        groups = data.get("host_groups", {})
-        # The loader's rule: any group named in host_groups, discovered hosts
-        # included, compared after stripping.
-        configured_groups = (
-            {group.strip() for group in groups.values() if isinstance(group, str)}
-            if isinstance(groups, dict)
-            else set()
-        )
-        if isinstance(host_overrides, dict):
-            overrides["hosts"] = {
-                host: value
-                for host, value in host_overrides.items()
-                if host in active_hosts
-            }
-        if isinstance(group_overrides, dict):
-            overrides["groups"] = {
-                group: value
-                for group, value in group_overrides.items()
-                if group in configured_groups
-            }
+        for group in unused_group_overrides(data):
+            del overrides["groups"][group]
+        scoped = overrides.get("hosts")
+        if isinstance(scoped, dict):
+            # The loader strips the aliases in both lists.
+            active = {host.strip() for host in data["hosts"]}
+            active -= {host.strip() for host in data["exclude_hosts"]}
+            for host in scoped.keys() - active:
+                del scoped[host]
 
     def update_host_group(self, host: str, group: str) -> dict[str, object]:
         """Persist or clear one explicitly configured host's shared group."""

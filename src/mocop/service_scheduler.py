@@ -9,8 +9,9 @@ import threading
 import time
 import traceback
 import zlib
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from heapq import nsmallest
 from typing import TYPE_CHECKING
 
@@ -63,6 +64,28 @@ class _ScheduledProbe:
 class _ProbeBatch:
     started_at: float
     remaining: int
+
+
+@dataclass(slots=True)
+class _Loop:
+    """What one ``run`` owns. Only its thread reads or writes these fields."""
+
+    probes: ThreadPoolExecutor
+    discoveries: ThreadPoolExecutor
+    in_flight: dict[Future[ProbeResult], _ScheduledProbe] = field(default_factory=dict)
+    batches: dict[int, _ProbeBatch] = field(default_factory=dict)
+    # Start and interval of each host's last healthy probe, for repacing.
+    healthy: dict[str, tuple[float, float]] = field(default_factory=dict)
+    active_hosts: tuple[str, ...] = ()
+    generation: int = -1
+    refresh_at: float = 0.0
+    discovery: Future[HostDiscoverySnapshot] | None = None
+    discovery_generation: int = -1
+    next_batch_id: int = 1
+    last_completed_batch_id: int = 0
+
+    def busy_hosts(self) -> set[str]:
+        return {task.host for task in self.in_flight.values()}
 
 
 class MonitorService:
@@ -220,15 +243,13 @@ class MonitorService:
             self._state.reschedule_retry(host, max(0.0, new_deadline - now))
 
     def poll_once(self) -> None:
+        """Probe every due host and wait for the results, for ``--once``."""
         config, generation = self._config_snapshot()
         try:
             discovery = resolve_host_discovery(self._host_source, config)
             hosts = discovery.hosts
         except (OSError, ValueError) as exc:
-            print(f"Host discovery failed: {exc}", file=sys.stderr)
-            self._state.set_collector_error(
-                "SSH host discovery failed; check the monitor configuration"
-            )
+            self._report_discovery_failure(exc)
             return
         with self._config_lock:
             if generation != self._config_generation:
@@ -267,334 +288,93 @@ class MonitorService:
                 }
             for future in as_completed(futures):
                 host, incarnation = futures[future]
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    _log_unexpected_collector_exception(host, exc)
-                    self._state.set_collector_error(
-                        "Resource collector encountered an internal probe failure; "
-                        "inspect service logs"
-                    )
-                    result = self._state.unexpected_probe_result(host)
+                result = self._probe_result(host, future)
                 if (
                     incarnation is None
                     or self._state.host_incarnation(host) != incarnation
                 ):
                     continue
-                if result.status == "online":
-                    self._failure_counts.pop(host, None)
-                    self._backoff_policies.pop(host, None)
-                    override = config.host_override(host)
-                    if override and override.poll_interval_seconds is not None:
-                        self._next_probe_at[host] = now + override.poll_interval_seconds
-                    else:
-                        self._next_probe_at.pop(host, None)
-                    retry_after_seconds = None
-                else:
-                    failures = self._failure_counts.get(host, 0) + 1
-                    self._failure_counts[host] = failures
-                    interval = self._host_poll_interval(host, config)
-                    delay = self._backoff_delay(
-                        interval,
-                        failures,
-                        host,
-                        config.retry_jitter_pct,
-                    )
-                    self._next_probe_at[host] = time.monotonic() + delay
-                    self._backoff_policies[host] = (
-                        interval,
-                        config.retry_jitter_pct,
-                    )
-                    retry_after_seconds = delay
+                online = result.status == "online"
+                retry_after_seconds = self._record_outcome(
+                    host,
+                    result,
+                    config,
+                    started_at=now,
+                    completed_at=now if online else time.monotonic(),
+                )
+                override = config.host_override(host)
+                if online and (
+                    override is None or override.poll_interval_seconds is None
+                ):
+                    # The caller sets the fleet cadence: a healthy host is due
+                    # in its next call unless an override paces it.
+                    self._next_probe_at.pop(host, None)
                 self._state.apply(
                     result,
                     retry_after_seconds=retry_after_seconds,
                     expected_incarnation=incarnation,
                 )
 
+    def _report_discovery_failure(self, exc: Exception) -> None:
+        print(f"Host discovery failed: {exc}", file=sys.stderr)
+        self._state.set_collector_error(
+            "SSH host discovery failed; check the monitor configuration"
+        )
+
+    def _probe_result(self, host: str, future: Future[ProbeResult]) -> ProbeResult:
+        """A finished probe's result, or a generic error for an internal fault."""
+        try:
+            return future.result()
+        except Exception as exc:
+            _log_unexpected_collector_exception(host, exc)
+            self._state.set_collector_error(
+                "Resource collector encountered an internal probe failure; "
+                "inspect service logs"
+            )
+            return self._state.unexpected_probe_result(host)
+
+    def _record_outcome(
+        self,
+        host: str,
+        result: ProbeResult,
+        config: MonitorConfig,
+        *,
+        started_at: float,
+        completed_at: float,
+    ) -> float | None:
+        """Schedule the host's next probe; return the delay after a failure."""
+        interval = self._host_poll_interval(host, config)
+        if result.status == "online":
+            self._failure_counts.pop(host, None)
+            self._backoff_policies.pop(host, None)
+            self._next_probe_at[host] = max(started_at + interval, completed_at)
+            return None
+        failures = self._failure_counts.get(host, 0) + 1
+        delay = self._backoff_delay(interval, failures, host, config.retry_jitter_pct)
+        self._failure_counts[host] = failures
+        self._backoff_policies[host] = (interval, config.retry_jitter_pct)
+        self._next_probe_at[host] = completed_at + delay
+        return delay
+
     def run(self, stop_event: threading.Event) -> None:
         """Run independently paced host probes on one bounded worker pool."""
-        pool = ThreadPoolExecutor(
-            max_workers=_MAX_PROBE_WORKERS,
-            thread_name_prefix="gpu-probe",
+        loop = _Loop(
+            probes=ThreadPoolExecutor(
+                max_workers=_MAX_PROBE_WORKERS, thread_name_prefix="gpu-probe"
+            ),
+            discoveries=ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="gpu-discovery"
+            ),
         )
-        in_flight: dict[Future[ProbeResult], _ScheduledProbe] = {}
-        in_flight_hosts: set[str] = set()
-        batches: dict[int, _ProbeBatch] = {}
-        healthy_started_at: dict[str, float] = {}
-        healthy_intervals: dict[str, float] = {}
-        active_hosts: tuple[str, ...] = ()
-        active_host_set: set[str] = set()
-        refresh_at = 0.0
-        inventory_generation = -1
-        next_batch_id = 1
-        last_completed_batch_id = 0
-
-        discovery_pool = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="gpu-discovery"
-        )
-        discovery_future: Future[HostDiscoverySnapshot] | None = None
-        discovery_generation = -1
-
-        def discovery_failed(exc: Exception, now: float) -> None:
-            nonlocal refresh_at
-            print(f"Host discovery failed: {exc}", file=sys.stderr)
-            self._state.set_collector_error(
-                "SSH host discovery failed; check the monitor configuration"
-            )
-            refresh_at = now + min(self._state.poll_interval_seconds(), 5.0)
-
-        def drain_completed() -> None:
-            nonlocal last_completed_batch_id
-            completed = tuple(future for future in in_flight if future.done())
-            for future in completed:
-                task = in_flight.pop(future)
-                in_flight_hosts.discard(task.host)
-                with self._probe_control_lock:
-                    self._runtime_in_flight.discard(task.host)
-                completed_at = time.monotonic()
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    _log_unexpected_collector_exception(task.host, exc)
-                    self._state.set_collector_error(
-                        "Resource collector encountered an internal probe failure; "
-                        "inspect service logs"
-                    )
-                    result = self._state.unexpected_probe_result(task.host)
-
-                batch = batches.get(task.batch_id)
-                batch_duration_seconds: float | None = None
-                if batch is not None:
-                    batch.remaining -= 1
-                    if batch.remaining == 0:
-                        if task.batch_id > last_completed_batch_id:
-                            batch_duration_seconds = completed_at - batch.started_at
-                            last_completed_batch_id = task.batch_id
-                        del batches[task.batch_id]
-
-                if (
-                    task.host in active_host_set
-                    and self._state.host_incarnation(task.host) == task.incarnation
-                ):
-                    current_config, _ = self._config_snapshot()
-                    if result.status == "online":
-                        self._failure_counts.pop(task.host, None)
-                        self._backoff_policies.pop(task.host, None)
-                        interval = self._host_poll_interval(task.host, current_config)
-                        self._next_probe_at[task.host] = max(
-                            task.started_at + interval,
-                            completed_at,
-                        )
-                        healthy_started_at[task.host] = task.started_at
-                        healthy_intervals[task.host] = interval
-                        retry_after_seconds = None
-                    else:
-                        healthy_started_at.pop(task.host, None)
-                        healthy_intervals.pop(task.host, None)
-                        failures = self._failure_counts.get(task.host, 0) + 1
-                        self._failure_counts[task.host] = failures
-                        interval = self._host_poll_interval(task.host, current_config)
-                        delay = self._backoff_delay(
-                            interval,
-                            failures,
-                            task.host,
-                            current_config.retry_jitter_pct,
-                        )
-                        self._next_probe_at[task.host] = completed_at + delay
-                        self._backoff_policies[task.host] = (
-                            interval,
-                            current_config.retry_jitter_pct,
-                        )
-                        retry_after_seconds = delay
-                    self._state.apply(
-                        result,
-                        retry_after_seconds=retry_after_seconds,
-                        poll_cycle_duration_seconds=batch_duration_seconds,
-                        expected_incarnation=task.incarnation,
-                    )
-                else:
-                    if isinstance(self._probe, InventoryAwareResourceProbe):
-                        # The removed host may have refreshed its rate
-                        # baseline while its already-running probe was
-                        # completing.
-                        self._probe.retain_hosts(active_host_set)
-                    if batch_duration_seconds is not None:
-                        self._state.record_poll_cycle(batch_duration_seconds)
-
         try:
             while not stop_event.is_set():
                 self._scheduler_wakeup.clear()
-                now = time.monotonic()
-                config, generation = self._config_snapshot()
-                if isinstance(self._probe, AttendedAwareResourceProbe):
-                    self._probe.set_attended(self._state.dashboard_attended())
-
-                if generation != inventory_generation:
-                    refresh_at = 0.0
-                    inventory_generation = generation
-                discovery = None
-                if discovery_future is not None and discovery_future.done():
-                    finished = discovery_future
-                    discovery_future = None
-                    if discovery_generation == generation:
-                        try:
-                            discovery = finished.result()
-                        except (OSError, ValueError) as exc:
-                            discovery_failed(exc, now)
-                        else:
-                            refresh_at = now + self._state.poll_interval_seconds()
-                if discovery_future is None and now >= refresh_at:
-                    if config.ssh_discovery.mode == "topology":
-                        discovery_generation = generation
-                        discovery_future = discovery_pool.submit(
-                            resolve_host_discovery, self._host_source, config
-                        )
-                        discovery_future.add_done_callback(self._wake_scheduler)
-                    else:
-                        try:
-                            discovery = resolve_host_discovery(
-                                self._host_source, config
-                            )
-                        except (OSError, ValueError) as exc:
-                            discovery_failed(exc, now)
-                        else:
-                            refresh_at = now + self._state.poll_interval_seconds()
-                with self._config_lock:
-                    if generation != self._config_generation:
-                        continue
-                    if discovery is not None:
-                        self._discovered_hosts = tuple(
-                            host
-                            for host in discovery.hosts
-                            if host not in config.exclude_hosts
-                        )
-                        self._state.set_collector_error(None)
-                        self._state.install_discovery(
-                            self._discovered_hosts,
-                            discovery.host_groups,
-                            discovery.topology,
-                        )
-                    active_hosts = self._discovered_hosts or ()
-                    previous_host_set = active_host_set
-                    active_host_set = set(active_hosts)
-                    with self._probe_control_lock:
-                        self._runtime_hosts = set(active_hosts)
-                        self._manual_probe_requests.intersection_update(active_host_set)
-                    if active_host_set != previous_host_set:
-                        if isinstance(self._probe, InventoryAwareResourceProbe):
-                            self._probe.retain_hosts(active_host_set)
-                        self._prune_schedules(active_host_set)
-                        healthy_started_at = {
-                            host: started
-                            for host, started in healthy_started_at.items()
-                            if host in active_host_set
-                        }
-                        healthy_intervals = {
-                            host: interval
-                            for host, interval in healthy_intervals.items()
-                            if host in active_host_set
-                        }
-
-                self._rebase_failure_backoff(now, config)
-                with self._probe_control_lock:
-                    manually_due = tuple(
-                        host
-                        for host in self._manual_probe_requests
-                        if host in active_host_set
-                        and host not in self._runtime_in_flight
-                    )
-                for host in manually_due:
-                    self._next_probe_at[host] = 0.0
-                for host, started_at in healthy_started_at.items():
-                    if host in self._failure_counts or host in in_flight_hosts:
-                        continue
-                    interval = self._host_poll_interval(host, config)
-                    if healthy_intervals.get(host) == interval:
-                        continue
-                    self._next_probe_at[host] = started_at + interval
-                    healthy_intervals[host] = interval
-
-                drain_completed()
-
-                # A hot config replacement landed after this iteration took its
-                # snapshot; drop this round's submissions and restart the loop,
-                # where the update's wakeup re-snapshots the config and the
-                # inventory branch rebuilds the active host set before probing.
-                with self._config_lock:
-                    if stop_event.is_set():
-                        break
-                    if generation != self._config_generation:
-                        continue
-                    available_workers = max(0, config.max_workers - len(in_flight))
-                    if available_workers:
-                        due_hosts = tuple(
-                            item[2]
-                            for item in nsmallest(
-                                available_workers,
-                                (
-                                    (
-                                        self._next_probe_at.get(host, 0.0),
-                                        order,
-                                        host,
-                                    )
-                                    for order, host in enumerate(active_hosts)
-                                    if host not in in_flight_hosts
-                                    and self._next_probe_at.get(host, 0.0) <= now
-                                ),
-                            )
-                        )
-                        if due_hosts:
-                            batch_id = next_batch_id
-                            next_batch_id += 1
-                            batch_started_at = time.monotonic()
-                            batches[batch_id] = _ProbeBatch(
-                                started_at=batch_started_at,
-                                remaining=len(due_hosts),
-                            )
-                            self._state.begin_poll(due_hosts)
-                            for host in due_hosts:
-                                in_flight_hosts.add(host)
-                                with self._probe_control_lock:
-                                    self._runtime_in_flight.add(host)
-                                    self._manual_probe_requests.discard(host)
-                                try:
-                                    future = pool.submit(
-                                        self._probe.probe, host, config
-                                    )
-                                except Exception:
-                                    in_flight_hosts.discard(host)
-                                    with self._probe_control_lock:
-                                        self._runtime_in_flight.discard(host)
-                                    raise
-                                incarnation = self._state.host_incarnation(host)
-                                assert incarnation is not None
-                                in_flight[future] = _ScheduledProbe(
-                                    host=host,
-                                    started_at=batch_started_at,
-                                    batch_id=batch_id,
-                                    incarnation=incarnation,
-                                )
-                                future.add_done_callback(self._wake_scheduler)
-
-                wait_until = (
-                    float("inf") if discovery_future is not None else refresh_at
-                )
-                if len(in_flight) < config.max_workers:
-                    deadlines = (
-                        self._next_probe_at.get(host, 0.0)
-                        for host in active_hosts
-                        if host not in in_flight_hosts
-                    )
-                    wait_until = min(
-                        wait_until,
-                        min(deadlines, default=wait_until),
-                    )
-                wait_seconds = max(0.0, wait_until - time.monotonic())
-                # A stop() racing with the top-of-loop clear() may have had its
-                # wakeup consumed; recheck before committing to a long wait.
-                if stop_event.is_set():
-                    break
+                wait_seconds = self._run_cycle(loop, stop_event)
+                # None: the configuration changed mid-cycle, start over at once.
+                # A stop() racing with the clear() above may have had its wakeup
+                # consumed; recheck before committing to a long wait.
+                if wait_seconds is None or stop_event.is_set():
+                    continue
                 self._scheduler_wakeup.wait(
                     None if math.isinf(wait_seconds) else wait_seconds
                 )
@@ -606,14 +386,223 @@ class MonitorService:
             )
         finally:
             try:
-                drain_completed()
+                self._drain_completed(loop)
             finally:
-                discovery_pool.shutdown(wait=False, cancel_futures=True)
-                pool.shutdown(wait=False, cancel_futures=True)
+                loop.discoveries.shutdown(wait=False, cancel_futures=True)
+                loop.probes.shutdown(wait=False, cancel_futures=True)
             with self._probe_control_lock:
                 self._runtime_hosts.clear()
                 self._runtime_in_flight.clear()
                 self._manual_probe_requests.clear()
+
+    def _run_cycle(self, loop: _Loop, stop_event: threading.Event) -> float | None:
+        """Discover, collect results, and submit due probes once.
+
+        Returns the seconds until something is due (infinite when only a
+        wakeup can bring work), or ``None`` when a configuration replaced
+        meanwhile makes this cycle's snapshot obsolete.
+        """
+        now = time.monotonic()
+        config, generation = self._config_snapshot()
+        if isinstance(self._probe, AttendedAwareResourceProbe):
+            self._probe.set_attended(self._state.dashboard_attended())
+        if generation != loop.generation:
+            loop.refresh_at = 0.0
+            loop.generation = generation
+        discovery = self._next_discovery(loop, config, now)
+        with self._config_lock:
+            if generation != self._config_generation:
+                return None
+            self._install_inventory(loop, config, discovery)
+        self._rebase_failure_backoff(now, config)
+        self._repace(loop, config)
+        self._drain_completed(loop)
+        # A hot config replacement may have landed since the snapshot. Submit
+        # nothing then: its wakeup re-snapshots the config, and the inventory
+        # step rebuilds the active host set before probing.
+        with self._config_lock:
+            if stop_event.is_set() or generation != self._config_generation:
+                return None
+            self._submit_due(loop, config, now)
+        return self._seconds_until_due(loop, config)
+
+    def _next_discovery(
+        self, loop: _Loop, config: MonitorConfig, now: float
+    ) -> HostDiscoverySnapshot | None:
+        """Return a discovery that finished for this generation, if any.
+
+        Topology discovery runs ``ssh -G`` per alias, so it goes to its own
+        worker and is picked up by a later cycle; reading aliases is immediate.
+        """
+        discovery = None
+        if loop.discovery is not None and loop.discovery.done():
+            finished, loop.discovery = loop.discovery, None
+            if loop.discovery_generation == loop.generation:
+                discovery = self._resolve_discovery(loop, finished.result, now)
+        if loop.discovery is None and now >= loop.refresh_at:
+            if config.ssh_discovery.mode == "topology":
+                loop.discovery_generation = loop.generation
+                loop.discovery = loop.discoveries.submit(
+                    resolve_host_discovery, self._host_source, config
+                )
+                loop.discovery.add_done_callback(self._wake_scheduler)
+            else:
+                discovery = self._resolve_discovery(
+                    loop, lambda: resolve_host_discovery(self._host_source, config), now
+                )
+        return discovery
+
+    def _resolve_discovery(
+        self, loop: _Loop, resolve: Callable[[], HostDiscoverySnapshot], now: float
+    ) -> HostDiscoverySnapshot | None:
+        try:
+            discovery = resolve()
+        except (OSError, ValueError) as exc:
+            self._report_discovery_failure(exc)
+            loop.refresh_at = now + min(self._state.poll_interval_seconds(), 5.0)
+            return None
+        loop.refresh_at = now + self._state.poll_interval_seconds()
+        return discovery
+
+    def _install_inventory(
+        self,
+        loop: _Loop,
+        config: MonitorConfig,
+        discovery: HostDiscoverySnapshot | None,
+    ) -> None:
+        """Adopt the current host list; the caller holds the config lock."""
+        if discovery is not None:
+            self._discovered_hosts = tuple(
+                host for host in discovery.hosts if host not in config.exclude_hosts
+            )
+            self._state.set_collector_error(None)
+            self._state.install_discovery(
+                self._discovered_hosts, discovery.host_groups, discovery.topology
+            )
+        previous_hosts = set(loop.active_hosts)
+        loop.active_hosts = self._discovered_hosts or ()
+        active_hosts = set(loop.active_hosts)
+        with self._probe_control_lock:
+            self._runtime_hosts = set(active_hosts)
+            self._manual_probe_requests.intersection_update(active_hosts)
+        if active_hosts == previous_hosts:
+            return
+        if isinstance(self._probe, InventoryAwareResourceProbe):
+            self._probe.retain_hosts(active_hosts)
+        self._prune_schedules(active_hosts)
+        loop.healthy = {
+            host: pace for host, pace in loop.healthy.items() if host in active_hosts
+        }
+
+    def _repace(self, loop: _Loop, config: MonitorConfig) -> None:
+        """Make manual requests due now and follow changed poll intervals."""
+        with self._probe_control_lock:
+            for host in self._manual_probe_requests - self._runtime_in_flight:
+                if host in loop.active_hosts:
+                    self._next_probe_at[host] = 0.0
+        busy = loop.busy_hosts()
+        for host, (started_at, paced_interval) in loop.healthy.items():
+            if host in self._failure_counts or host in busy:
+                continue
+            interval = self._host_poll_interval(host, config)
+            if paced_interval != interval:
+                self._next_probe_at[host] = started_at + interval
+                loop.healthy[host] = (started_at, interval)
+
+    def _drain_completed(self, loop: _Loop) -> None:
+        for future in tuple(item for item in loop.in_flight if item.done()):
+            task = loop.in_flight.pop(future)
+            with self._probe_control_lock:
+                self._runtime_in_flight.discard(task.host)
+            completed_at = time.monotonic()
+            result = self._probe_result(task.host, future)
+            batch_duration_seconds = self._finish_batch_member(loop, task, completed_at)
+            if (
+                task.host not in loop.active_hosts
+                or self._state.host_incarnation(task.host) != task.incarnation
+            ):
+                if isinstance(self._probe, InventoryAwareResourceProbe):
+                    # The removed host may have refreshed its rate baseline
+                    # while its already-running probe was completing.
+                    self._probe.retain_hosts(set(loop.active_hosts))
+                if batch_duration_seconds is not None:
+                    self._state.record_poll_cycle(batch_duration_seconds)
+                continue
+            config, _ = self._config_snapshot()
+            retry_after_seconds = self._record_outcome(
+                task.host,
+                result,
+                config,
+                started_at=task.started_at,
+                completed_at=completed_at,
+            )
+            if retry_after_seconds is None:
+                interval = self._host_poll_interval(task.host, config)
+                loop.healthy[task.host] = (task.started_at, interval)
+            else:
+                loop.healthy.pop(task.host, None)
+            self._state.apply(
+                result,
+                retry_after_seconds=retry_after_seconds,
+                poll_cycle_duration_seconds=batch_duration_seconds,
+                expected_incarnation=task.incarnation,
+            )
+
+    @staticmethod
+    def _finish_batch_member(
+        loop: _Loop, task: _ScheduledProbe, completed_at: float
+    ) -> float | None:
+        """Return the batch duration when this probe completes the newest batch."""
+        batch = loop.batches[task.batch_id]
+        batch.remaining -= 1
+        if batch.remaining:
+            return None
+        del loop.batches[task.batch_id]
+        if task.batch_id <= loop.last_completed_batch_id:
+            return None
+        loop.last_completed_batch_id = task.batch_id
+        return completed_at - batch.started_at
+
+    def _submit_due(self, loop: _Loop, config: MonitorConfig, now: float) -> None:
+        """Fill the free workers, longest overdue first; caller holds the lock."""
+        available_workers = max(0, config.max_workers - len(loop.in_flight))
+        busy = loop.busy_hosts()
+        due = nsmallest(
+            available_workers,
+            (
+                (self._next_probe_at.get(host, 0.0), order, host)
+                for order, host in enumerate(loop.active_hosts)
+                if host not in busy and self._next_probe_at.get(host, 0.0) <= now
+            ),
+        )
+        if not due:
+            return
+        due_hosts = tuple(host for _due_at, _order, host in due)
+        batch_id = loop.next_batch_id
+        loop.next_batch_id += 1
+        started_at = time.monotonic()
+        loop.batches[batch_id] = _ProbeBatch(started_at, remaining=len(due_hosts))
+        self._state.begin_poll(due_hosts)
+        for host in due_hosts:
+            incarnation = self._state.host_incarnation(host)
+            assert incarnation is not None
+            with self._probe_control_lock:
+                self._runtime_in_flight.add(host)
+                self._manual_probe_requests.discard(host)
+            future = loop.probes.submit(self._probe.probe, host, config)
+            loop.in_flight[future] = _ScheduledProbe(
+                host, started_at, batch_id, incarnation
+            )
+            future.add_done_callback(self._wake_scheduler)
+
+    def _seconds_until_due(self, loop: _Loop, config: MonitorConfig) -> float:
+        wait_until = math.inf if loop.discovery is not None else loop.refresh_at
+        if len(loop.in_flight) < config.max_workers:
+            busy = loop.busy_hosts()
+            for host in loop.active_hosts:
+                if host not in busy:
+                    wait_until = min(wait_until, self._next_probe_at.get(host, 0.0))
+        return max(0.0, wait_until - time.monotonic())
 
     def _prune_schedules(self, active_hosts: set[str]) -> None:
         self._failure_counts = {

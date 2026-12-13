@@ -210,11 +210,11 @@ class AuthenticationTests(unittest.TestCase):
         ):
             with (
                 patch(
-                    "mocop.__main__.read_access_token",
+                    "mocop.monitor_command.read_access_token",
                     side_effect=AssertionError("token read"),
                 ),
                 patch(
-                    "mocop.__main__.MonitorHttpServer",
+                    "mocop.monitor_command.MonitorHttpServer",
                     side_effect=OSError("test bind stop"),
                 ) as server,
                 redirect_stdout(io.StringIO()),

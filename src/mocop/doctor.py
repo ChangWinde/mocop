@@ -23,7 +23,7 @@ from typing import TextIO
 
 from . import probe
 from .config import MonitorConfig, is_safe_alias
-from .discovery import OpenSshConfigHostSource
+from .discovery import HostDiscoverySnapshot, OpenSshConfigHostSource
 from .lifecycle import user_unit_path
 from .probe import (
     OpenSshLinuxResourceProbe,
@@ -717,161 +717,178 @@ def run_doctor(
     stdout: TextIO = sys.stdout,
 ) -> int:
     """Diagnose configured aliases; return 0 when every alias is usable."""
-    if profile and not probe_connection:
-        return _refuse(
-            "--profile requires live connection tests",
-            "INVALID_ARGUMENTS",
-            as_json,
-            stdout,
+    try:
+        for flag, requested in (("--profile", profile), ("--probe", collect)):
+            if requested and not probe_connection:
+                raise _DoctorRefusal(
+                    f"{flag} requires live connection tests", "INVALID_ARGUMENTS"
+                )
+        discovery, selected = _select_hosts(config, host_filter)
+    except _DoctorRefusal as refusal:
+        return _refuse(str(refusal), refusal.code, as_json, stdout)
+    local_host = config.local_host if config.local_host in selected else None
+    remote_hosts = tuple(host for host in selected if host != local_host)
+    diagnosed = _diagnose_remote_hosts(
+        remote_hosts,
+        config,
+        probe_connection=probe_connection,
+        profile=profile,
+        collect=collect,
+    )
+    _warn_on_shared_control_paths(diagnosed)
+    by_alias = dict(zip(remote_hosts, diagnosed, strict=True))
+    if local_host is not None:
+        by_alias[local_host] = {
+            "alias": local_host,
+            "local": True,
+            "reachable": True,
+            "transport": "local",
+        }
+    reports = [by_alias[host] for host in selected]
+    failed = any(_report_failed(report) for report in reports)
+    document: dict[str, object] = {
+        "ok": not failed,
+        "transportDiscipline": {
+            "connectTimeoutSeconds": config.connect_timeout_seconds,
+            "probeTimeoutSeconds": config.probe_timeout_seconds,
+            "serverAliveIntervalSeconds": probe.keepalive_interval_seconds(config),
+            "serverAliveCountMax": probe.SERVER_ALIVE_COUNT_MAX,
+        },
+        "localHost": local_host,
+        "discoveryWarnings": list(discovery.warnings),
+        "hosts": reports,
+        "status": "failed" if failed else "ok",
+    }
+    service = _service_staleness()
+    if service is not None:
+        document["service"] = service
+    if as_json:
+        json.dump(document, stdout, ensure_ascii=False, indent=2)
+        stdout.write("\n")
+    else:
+        _write_text_summary(
+            config, discovery.warnings, local_host, reports, service, stdout
         )
-    if collect and not probe_connection:
-        return _refuse(
-            "--probe requires live connection tests",
-            "INVALID_ARGUMENTS",
-            as_json,
-            stdout,
-        )
+    return 1 if failed else 0
+
+
+class _DoctorRefusal(Exception):
+    """The request cannot be diagnosed; ``code`` names why."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _select_hosts(
+    config: MonitorConfig, host_filter: tuple[str, ...]
+) -> tuple[HostDiscoverySnapshot, tuple[str, ...]]:
+    """The discovery and the monitored hosts to diagnose, in its order."""
     try:
         discovery = OpenSshConfigHostSource().discovery(config)
     except (OSError, ValueError) as exc:
-        return _refuse(
-            f"host discovery failed: {exc}",
-            "HOST_DISCOVERY_FAILED",
-            as_json,
-            stdout,
+        raise _DoctorRefusal(
+            f"host discovery failed: {exc}", "HOST_DISCOVERY_FAILED"
+        ) from exc
+    unknown = sorted(set(host_filter) - set(discovery.hosts))
+    if unknown:
+        raise _DoctorRefusal(
+            f"unknown monitored aliases: {', '.join(unknown)}", "UNKNOWN_HOST"
         )
-    monitored_hosts = discovery.hosts
-    if host_filter:
-        unknown = tuple(host for host in host_filter if host not in monitored_hosts)
-        if unknown:
-            return _refuse(
-                f"unknown monitored aliases: {', '.join(sorted(unknown))}",
-                "UNKNOWN_HOST",
-                as_json,
-                stdout,
-            )
-        selected_hosts = tuple(host for host in monitored_hosts if host in host_filter)
-    else:
-        selected_hosts = monitored_hosts
-    selected_local_host = (
-        config.local_host if config.local_host in selected_hosts else None
+    selected = tuple(
+        host for host in discovery.hosts if not host_filter or host in host_filter
     )
-    remote_hosts = tuple(host for host in selected_hosts if host != selected_local_host)
+    return discovery, selected
 
-    keepalive_interval = probe.keepalive_interval_seconds(config)
-    transport = {
-        "connectTimeoutSeconds": config.connect_timeout_seconds,
-        "probeTimeoutSeconds": config.probe_timeout_seconds,
-        "serverAliveIntervalSeconds": keepalive_interval,
-        "serverAliveCountMax": probe.SERVER_ALIVE_COUNT_MAX,
-    }
-    reports: list[dict[str, object]] = []
+
+def _diagnose_remote_hosts(
+    hosts: tuple[str, ...],
+    config: MonitorConfig,
+    *,
+    probe_connection: bool,
+    profile: bool,
+    collect: bool,
+) -> list[dict[str, object]]:
+    """Diagnose hosts in parallel; an interrupt ends every child process."""
+    if not hosts:
+        return []
     # One shared probe instance is the production arrangement: the monitor
     # service drives every host through a single probe as well.
-    collection_probe = OpenSshLinuxResourceProbe() if collect and remote_hosts else None
+    collection_probe = OpenSshLinuxResourceProbe() if collect else None
     process_registry = _ActiveProcessRegistry()
-    executor: ThreadPoolExecutor | None = None
-    futures = []
+    executor = ThreadPoolExecutor(
+        max_workers=max(1, min(config.max_workers, len(hosts)))
+    )
     try:
-        if remote_hosts:
-            workers = max(1, min(config.max_workers, len(remote_hosts)))
-            executor = ThreadPoolExecutor(max_workers=workers)
-            futures = [
-                executor.submit(
-                    _diagnose_host,
-                    alias,
-                    config,
-                    probe_connection=probe_connection,
-                    profile=profile,
-                    collection_probe=collection_probe,
-                    process_registry=process_registry,
-                )
-                for alias in remote_hosts
-            ]
-            indexed = {future: index for index, future in enumerate(futures)}
-            ordered_reports: list[dict[str, object] | None] = [None] * len(futures)
-            pending = set(futures)
-            while pending:
-                done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
-                for future in done:
-                    ordered_reports[indexed[future]] = future.result()
-            reports = [report for report in ordered_reports if report is not None]
-        if selected_local_host is not None:
-            local_report = {
-                "alias": selected_local_host,
-                "local": True,
-                "reachable": True,
-                "transport": "local",
-            }
-            reports.insert(selected_hosts.index(selected_local_host), local_report)
+        futures = [
+            executor.submit(
+                _diagnose_host,
+                alias,
+                config,
+                probe_connection=probe_connection,
+                profile=profile,
+                collection_probe=collection_probe,
+                process_registry=process_registry,
+            )
+            for alias in hosts
+        ]
+        pending = set(futures)
+        while pending:
+            # A bounded wait keeps Ctrl+C responsive, and reading each result
+            # as it finishes surfaces a failure before the slowest host ends.
+            done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()
+        return [future.result() for future in futures]
     except BaseException:
         process_registry.cancel()
         if collection_probe is not None:
             collection_probe.cancel()
-        for future in futures:
-            future.cancel()
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
-            executor = None
         raise
     finally:
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
+        executor.shutdown(wait=True, cancel_futures=True)
         if collection_probe is not None:
             collection_probe.close()
         process_registry.close()
-    _warn_on_shared_control_paths(reports)
-    failed = tuple(report["alias"] for report in reports if _report_failed(report))
-    service = _service_staleness()
 
-    if as_json:
-        document: dict[str, object] = {
-            "ok": not failed,
-            "transportDiscipline": transport,
-            "localHost": selected_local_host,
-            "discoveryWarnings": list(discovery.warnings),
-            "hosts": reports,
-            "status": "ok" if not failed else "failed",
-        }
-        if service is not None:
-            document["service"] = service
-        json.dump(document, stdout, ensure_ascii=False, indent=2)
-        stdout.write("\n")
-    else:
-        stdout.write(
-            "probe transport: ConnectTimeout="
-            f"{transport['connectTimeoutSeconds']}s "
-            f"ServerAlive={keepalive_interval}sx{probe.SERVER_ALIVE_COUNT_MAX} "
-            f"probe timeout {transport['probeTimeoutSeconds']}s\n"
-        )
-        for warning in discovery.warnings:
-            stdout.write(f"discovery: {warning}\n")
-        if selected_local_host:
-            stdout.write(f"{selected_local_host}: local target, SSH not used\n")
-        for report in reports:
-            if report.get("local"):
-                continue
+
+def _write_text_summary(
+    config: MonitorConfig,
+    discovery_warnings: tuple[str, ...],
+    local_host: str | None,
+    reports: list[dict[str, object]],
+    service: dict[str, object] | None,
+    stdout: TextIO,
+) -> None:
+    stdout.write(
+        f"probe transport: ConnectTimeout={config.connect_timeout_seconds}s "
+        f"ServerAlive={probe.keepalive_interval_seconds(config)}"
+        f"sx{probe.SERVER_ALIVE_COUNT_MAX} "
+        f"probe timeout {config.probe_timeout_seconds}s\n"
+    )
+    for warning in discovery_warnings:
+        stdout.write(f"discovery: {warning}\n")
+    if local_host is not None:
+        stdout.write(f"{local_host}: local target, SSH not used\n")
+    for report in reports:
+        if not report.get("local"):
             _write_text_report(report, stdout)
-        if not remote_hosts and selected_local_host is None:
-            stdout.write("no remote SSH aliases are configured\n")
-        if service is not None:
-            source_note = (
-                " (start time estimated from uptime)"
-                if service.get("startedEpochSource") != "systemd"
-                else ""
-            )
-            if service["staleCode"]:
-                stdout.write(
-                    "service: installed code is newer than the running service"
-                    " — restart to apply (systemctl --user restart mocop)"
-                    f"{source_note}\n"
-                )
-            else:
-                stdout.write(
-                    f"service: running code matches the installation{source_note}\n"
-                )
-
-    return 1 if failed else 0
+    if not reports:
+        stdout.write("no remote SSH aliases are configured\n")
+    if service is None:
+        return
+    verdict = (
+        "installed code is newer than the running service"
+        " — restart to apply (systemctl --user restart mocop)"
+        if service["staleCode"]
+        else "running code matches the installation"
+    )
+    source_note = (
+        ""
+        if service.get("startedEpochSource") == "systemd"
+        else " (start time estimated from uptime)"
+    )
+    stdout.write(f"service: {verdict}{source_note}\n")
 
 
 def _report_failed(report: dict[str, object]) -> bool:

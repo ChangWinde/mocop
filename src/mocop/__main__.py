@@ -3,24 +3,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import secrets
 import shlex
-import signal
 import socket
 import sys
-import threading
 from pathlib import Path
 
 from . import client as api_client
 from .brief import render_brief
 from .cli_arguments import parse_arguments
 from .config import MonitorConfig
-from .config_loader import load_config, load_private_config, resolve_config_path
+from .config_loader import load_config, resolve_config_path
 from .config_report import config_check_report, print_config_check_report
 from .config_values import ConfigError
-from .discovery import OpenSshConfigHostSource
 from .doctor import run_doctor
-from .inventory import ConfigInventory
 from .lifecycle import (
     LifecycleError,
     UserServiceManager,
@@ -31,17 +26,7 @@ from .lifecycle import (
     user_unit_path,
 )
 from .migration import migrate_config
-from .notifications import (
-    DisabledNotificationSink,
-    NotificationError,
-    create_notification_sink,
-)
-from .persistence import create_persistence
-from .persistence_api import DisabledPersistence, PersistenceError
-from .probe import OpenSshLinuxResourceProbe
-from .service import MonitorService, StateStore
-from .updates import UpdateManager
-from .web import MonitorHttpServer
+from .monitor_command import run_monitor
 
 
 def _emit_json(payload: dict[str, object]) -> None:
@@ -60,210 +45,6 @@ def _cli_failure(
     else:
         print(f"{prefix}: {message}", file=sys.stderr)
     return 2
-
-
-def _run_monitor(args: argparse.Namespace) -> int:
-    if args.managed_service and args.config is None:
-        print(
-            "Configuration error: --managed-service requires --config and "
-            "--access-token-file; re-run `mocop service install`",
-            file=sys.stderr,
-        )
-        return 2
-    try:
-        config_path = (
-            Path(os.path.abspath(args.config.expanduser()))
-            if args.managed_service
-            else resolve_config_path(args.config)
-        )
-        config = (
-            load_private_config(config_path)
-            if args.managed_service
-            else load_config(config_path)
-        )
-    except (ConfigError, RuntimeError, UnicodeError, OSError) as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return 2
-    access_token = ""
-    if config.authentication == "none":
-        if not args.once:
-            print(
-                "Authentication disabled: all reachable clients have operator access.",
-                file=sys.stderr,
-            )
-    elif args.managed_service and args.access_token_file is None:
-        print(
-            "Configuration error: --managed-service requires --access-token-file; "
-            "re-run `mocop service install`",
-            file=sys.stderr,
-        )
-        return 2
-    elif args.access_token_file is not None:
-        try:
-            access_token = read_access_token(args.access_token_file)
-        except LifecycleError as exc:
-            print(f"Configuration error: {exc}", file=sys.stderr)
-            return 2
-    elif not args.once:
-        # Foreground servers receive an ephemeral per-process capability. It
-        # is printed only in the operator's terminal and is never persisted.
-        access_token = secrets.token_urlsafe(32)
-
-    persistence = DisabledPersistence()
-    restored = persistence.load(config.history_points, config.incident_history_points)
-    if not args.once:
-        try:
-            persistence = create_persistence(
-                config.persistence, busy_pct=config.thresholds.gpu_busy_pct
-            )
-            restored = persistence.load(
-                config.history_points, config.incident_history_points
-            )
-        except PersistenceError as exc:
-            persistence.close()
-            print(f"Persistence error: {exc}", file=sys.stderr)
-            return 2
-
-    notifications = DisabledNotificationSink()
-    if not args.once:
-        try:
-            notifications = create_notification_sink(
-                config.webhooks,
-                known_conditions=(
-                    (item.host, item.condition.key) for item in restored.open_incidents
-                ),
-            )
-        except NotificationError as exc:
-            persistence.close()
-            print(f"Notification error: {exc}", file=sys.stderr)
-            return 2
-
-    state = StateStore(
-        config.poll_interval_seconds,
-        config.thresholds,
-        history_points=config.history_points,
-        incident_history_points=config.incident_history_points,
-        collection_stale_cycles=config.collection_stale_cycles,
-        expected_gpu_counts=config.expected_gpu_counts,
-        incidents=config.incidents,
-        incident_actions=config.incident_actions,
-        host_incident_overrides=config.host_incident_overrides,
-        group_incident_overrides=config.group_incident_overrides,
-        maintenance_windows=config.maintenance_windows,
-        host_groups=config.host_groups,
-        host_display_names=config.host_display_names(),
-        persistence=persistence,
-        restored=restored,
-        topology=config.topology,
-        notifications=notifications,
-    )
-    host_source = OpenSshConfigHostSource()
-    monitor = MonitorService(
-        config=config,
-        host_source=host_source,
-        probe=OpenSshLinuxResourceProbe(),
-        state=state,
-    )
-    if args.once:
-        monitor.poll_once()
-        snapshot = state.snapshot()
-        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
-        if args.strict:
-            servers = snapshot.get("servers", [])
-            failed = sorted(
-                str(server.get("host"))
-                for server in servers
-                if server.get("status") != "online"
-            )
-            if not servers or failed:
-                detail = ", ".join(failed) if failed else "no configured hosts"
-                print(f"strict: not fully online: {detail}", file=sys.stderr)
-                return 1
-        return 0
-
-    stop_event = threading.Event()
-    restart_event = threading.Event()
-
-    def stop(_signum: int, _frame: object) -> None:
-        stop_event.set()
-
-    updates = UpdateManager(
-        config.updates,
-        restart=restart_event.set if args.managed_service else None,
-    )
-    try:
-        inventory = ConfigInventory(config_path, host_source, monitor.update_config)
-        server = MonitorHttpServer(
-            (config.listen_host, config.listen_port),
-            state,
-            inventory,
-            restart_event.set if args.managed_service else None,
-            monitor,
-            trusted_hosts=config.trusted_web_hosts,
-            access_token=access_token,
-            authentication=config.authentication,
-            updates=updates,
-        )
-    except (OSError, ValueError, UnicodeError) as exc:
-        print(
-            f"Cannot listen on {config.listen_host}:{config.listen_port}: {exc}",
-            file=sys.stderr,
-        )
-        persistence.close()
-        notifications.close()
-        return 1
-    server.timeout = 0.5
-
-    collector = threading.Thread(
-        target=monitor.run,
-        args=(stop_event,),
-        name="mocop-collector",
-        daemon=True,
-    )
-    previous_sigint = signal.getsignal(signal.SIGINT)
-    previous_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    collector_failed = False
-    shutdown_failed = False
-    try:
-        collector.start()
-        updates.start()
-        print(f"Configuration: {config_path}")
-        dashboard_url = api_client.service_url(config) + "/"
-        if not args.managed_service and access_token:
-            dashboard_url += f"#access_token={access_token}"
-        print(f"Mocop: {dashboard_url}")
-        while not stop_event.is_set() and not restart_event.is_set():
-            server.handle_request()
-            if (
-                not collector.is_alive()
-                and not stop_event.is_set()
-                and not restart_event.is_set()
-            ):
-                print("Collector scheduler stopped unexpectedly", file=sys.stderr)
-                collector_failed = True
-                break
-    finally:
-        signal.signal(signal.SIGINT, previous_sigint)
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        stop_event.set()
-        updates.stop()
-        monitor.stop()
-        server.server_close()
-        collector.join(timeout=monitor.shutdown_timeout_seconds())
-        if collector.is_alive():
-            print(
-                "Collector thread did not stop within the shutdown budget; "
-                "flushing persistence and notifications regardless",
-                file=sys.stderr,
-            )
-            shutdown_failed = True
-        persistence.close()
-        notifications.close()
-    if restart_event.is_set():
-        return 75  # EX_TEMPFAIL: systemd Restart=on-failure starts the new process.
-    return 1 if collector_failed or shutdown_failed else 0
 
 
 def _load_validated_config(
@@ -584,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         print("--strict requires --once", file=sys.stderr)
         return 2
     if args.command is None:
-        return _run_monitor(args)
+        return run_monitor(args)
     if args.command == "api":
         return _run_api(args)
     if args.command == "brief":

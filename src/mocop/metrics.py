@@ -1,8 +1,17 @@
+"""OpenMetrics 1.0 exposition of one state snapshot.
+
+Each family is one row of a table: its name, help, unit, and how to read its
+value. A value that reads as ``None`` omits that sample, and a family without
+samples is omitted whole.
+"""
+
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 
+from .config_values import is_integer
 from .models import epoch_seconds
 
 OPENMETRICS_CONTENT_TYPE = "application/openmetrics-text; version=1.0.0; charset=utf-8"
@@ -10,6 +19,7 @@ OPENMETRICS_MAX_SERIES = 100_000
 
 Labels = Sequence[tuple[str, str]]
 Sample = tuple[Labels, int | float]
+Record = Mapping[str, object]
 
 
 class OpenMetricsLimitError(ValueError):
@@ -98,39 +108,486 @@ def _seconds_from_milliseconds(value: object) -> float | None:
     return number / 1000 if number is not None else None
 
 
-def _append_optional(samples: list[Sample], labels: Labels, value: object) -> None:
-    number = _metric(value)
-    if number is not None:
-        samples.append((labels, number))
+@dataclass(frozen=True, slots=True)
+class _Gauge:
+    name: str
+    help: str
+    value: Callable[[Record], int | float | None]
+    unit: str | None = None
+    metric_type: str = "gauge"
 
 
-def _append_bytes(samples: list[Sample], labels: Labels, value: object) -> None:
-    number = _mib_as_bytes(value)
-    if number is not None:
-        samples.append((labels, number))
+def _read(
+    field: str, convert: Callable[[object], int | float | None] = _metric
+) -> Callable[[Record], int | float | None]:
+    return lambda record: convert(record.get(field))
 
 
-def _append_ratio(samples: list[Sample], labels: Labels, value: object) -> None:
-    number = _percentage_as_ratio(value)
-    if number is not None:
-        samples.append((labels, number))
+def _flag(field: str) -> Callable[[Record], int]:
+    return lambda record: int(bool(record.get(field)))
 
 
-def render_openmetrics(snapshot: Mapping[str, object]) -> bytes:
-    """Render one immutable state snapshot as an OpenMetrics 1.0 exposition."""
-    lines: list[str] = []
-    stats = snapshot.get("stats")
-    stats = stats if isinstance(stats, Mapping) else {}
-    servers_value = snapshot.get("servers")
-    servers = servers_value if isinstance(servers_value, list) else []
+def _is_true(field: str) -> Callable[[Record], int]:
+    return lambda record: int(record.get(field) is True)
+
+
+def _mapping(value: object) -> Record:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _within(
+    section: str, value: Callable[[Record], int | float | None]
+) -> Callable[[Record], int | float | None]:
+    """Read ``value`` from a nested object; a missing one reads as empty."""
+    return lambda record: value(_mapping(record.get(section)))
+
+
+def _known_boolean(value: object) -> int | None:
+    return int(value) if isinstance(value, bool) else None
+
+
+def _collection_ready(snapshot: Record) -> int:
+    return int(
+        snapshot.get("lastPollCompletedAt") is not None
+        and snapshot.get("collectorError") is None
+    )
+
+
+def _visible_processes(gpu: Record) -> int | None:
+    processes = gpu.get("processes")
+    if gpu.get("processes_available") is True and isinstance(processes, list):
+        return len(processes)
+    return None
+
+
+_SNAPSHOT_GAUGES = (
+    _Gauge(
+        "mocop_collection_ready",
+        "Whether at least one scheduler submission batch completed without a collector error.",
+        _collection_ready,
+    ),
+    _Gauge(
+        "mocop_collection_poll_interval_seconds",
+        "Configured global collection cadence.",
+        _read("pollIntervalSeconds"),
+        "seconds",
+    ),
+    _Gauge(
+        "mocop_collection_duration_seconds",
+        "Duration of the most recently completed scheduler submission batch.",
+        _read("lastPollDurationMs", _seconds_from_milliseconds),
+        "seconds",
+    ),
+    _Gauge(
+        "mocop_collection_last_completed_timestamp_seconds",
+        "Unix timestamp of the most recently completed scheduler submission batch.",
+        _read("lastPollCompletedAt", epoch_seconds),
+        "seconds",
+    ),
+    _Gauge(
+        "mocop_snapshot_generated_timestamp_seconds",
+        "Unix timestamp when this Mocop snapshot was generated.",
+        _read("generatedAt", epoch_seconds),
+        "seconds",
+    ),
+    _Gauge(
+        "mocop_persistence_enabled",
+        "Whether Mocop's history persistence subsystem is enabled.",
+        _within("persistence", _is_true("enabled")),
+    ),
+    _Gauge(
+        "mocop_persistence_healthy",
+        "Whether Mocop's history persistence subsystem is healthy.",
+        _within("persistence", _is_true("healthy")),
+    ),
+    _Gauge(
+        "mocop_notifications_enabled",
+        "Whether Mocop's notification delivery subsystem is enabled.",
+        _within("notifications", _is_true("enabled")),
+    ),
+    _Gauge(
+        "mocop_notifications_healthy",
+        "Whether Mocop's notification delivery subsystem is healthy.",
+        _within("notifications", _is_true("healthy")),
+    ),
+    _Gauge(
+        "mocop_persistence_queued_writes",
+        "History records waiting for persistence.",
+        _within("persistence", _read("queuedWrites")),
+    ),
+    _Gauge(
+        "mocop_persistence_dropped_writes",
+        "History records dropped since process start.",
+        _within("persistence", _read("droppedWrites")),
+        metric_type="counter",
+    ),
+    _Gauge(
+        "mocop_notifications_queued_deliveries",
+        "Webhook events waiting for delivery.",
+        _within("notifications", _read("queuedDeliveries")),
+    ),
+    _Gauge(
+        "mocop_notifications_dropped_deliveries",
+        "Webhook events dropped since process start.",
+        _within("notifications", _read("droppedDeliveries")),
+        metric_type="counter",
+    ),
+)
+_CLUSTER_GAUGES = (
+    _Gauge("mocop_cluster_servers", "Configured servers.", _read("servers")),
+    _Gauge(
+        "mocop_cluster_servers_online",
+        "Currently online servers.",
+        _read("onlineServers"),
+    ),
+    _Gauge(
+        "mocop_cluster_servers_stale",
+        "Servers exposing stale last-known data.",
+        _read("staleServers"),
+    ),
+    _Gauge(
+        "mocop_cluster_servers_maintenance",
+        "Servers in a maintenance window.",
+        _read("maintenanceServers"),
+    ),
+    _Gauge("mocop_cluster_gpus", "GPUs on currently online servers.", _read("gpus")),
+    _Gauge("mocop_cluster_gpus_busy", "Currently busy GPUs.", _read("busyGpus")),
+    _Gauge(
+        "mocop_cluster_servers_issue",
+        "Servers with any current issue.",
+        _read("issueServers"),
+    ),
+    _Gauge(
+        "mocop_cluster_servers_actionable_issue",
+        "Servers with a current issue excluding maintained hosts.",
+        _read("actionableIssueServers"),
+    ),
+    _Gauge(
+        "mocop_cluster_servers_incident",
+        "Servers with an active incident.",
+        _read("incidentServers"),
+    ),
+    _Gauge(
+        "mocop_cluster_servers_actionable_incident",
+        "Servers with an active incident excluding maintained hosts.",
+        _read("actionableIncidentServers"),
+    ),
+    _Gauge(
+        "mocop_cluster_incidents_active",
+        "Raw active incidents.",
+        _read("activeIncidents"),
+    ),
+    _Gauge(
+        "mocop_cluster_incidents_critical",
+        "Raw active critical incidents.",
+        _read("criticalIncidents"),
+    ),
+    _Gauge(
+        "mocop_cluster_incidents_actionable",
+        "Active incidents excluding maintained hosts.",
+        _read("actionableIncidents"),
+    ),
+    _Gauge(
+        "mocop_cluster_incidents_actionable_critical",
+        "Active critical incidents excluding maintained hosts.",
+        _read("actionableCriticalIncidents"),
+    ),
+    _Gauge(
+        "mocop_cluster_gpu_memory_total_bytes",
+        "Total VRAM on online GPUs.",
+        _read("memoryTotalMiB", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_cluster_gpu_memory_used_bytes",
+        "Used VRAM on online GPUs.",
+        _read("memoryUsedMiB", _mib_as_bytes),
+        "bytes",
+    ),
+)
+# Read from every host, reachable or not.
+_HOST_GAUGES = (
+    _Gauge(
+        "mocop_host_up",
+        "Whether the most recent host probe succeeded.",
+        lambda server: int(server.get("status") == "online"),
+    ),
+    _Gauge(
+        "mocop_host_stale",
+        "Whether host resources are last-known stale data.",
+        _flag("stale"),
+    ),
+    _Gauge(
+        "mocop_host_maintenance",
+        "Whether the host is in a maintenance window.",
+        lambda server: int(server.get("maintenance") is not None),
+    ),
+    _Gauge(
+        "mocop_host_polling",
+        "Whether a probe is currently running for the host.",
+        _flag("polling"),
+    ),
+    _Gauge(
+        "mocop_host_consecutive_failures",
+        "Consecutive failed probes for the host.",
+        _read("consecutiveFailures"),
+    ),
+    _Gauge(
+        "mocop_host_incidents_active",
+        "Raw active incidents for the host.",
+        _within("incidents", _read("active")),
+    ),
+    _Gauge(
+        "mocop_host_incidents_critical",
+        "Raw active critical incidents for the host.",
+        _within("incidents", _read("critical")),
+    ),
+    _Gauge(
+        "mocop_host_incidents_actionable",
+        "Active incidents for the host excluding maintenance silence.",
+        _within("incidents", _read("actionable")),
+    ),
+    _Gauge(
+        "mocop_host_incidents_actionable_critical",
+        "Active critical incidents for the host excluding maintenance silence.",
+        _within("incidents", _read("actionableCritical")),
+    ),
+    _Gauge(
+        "mocop_host_probe_latency_seconds",
+        "Duration of the most recent host probe attempt.",
+        _read("latencyMs", _seconds_from_milliseconds),
+        "seconds",
+    ),
+    _Gauge(
+        "mocop_host_probe_transport_retried",
+        "Whether the most recent probe retried a stale SSH transport.",
+        _flag("transportRetried"),
+    ),
+)
+# Read from the system sample of hosts that are online and not stale.
+_SYSTEM_GAUGES = (
+    _Gauge(
+        "mocop_host_cpu_utilization_ratio",
+        "Current host CPU utilization as a ratio.",
+        _read("cpu_usage_pct", _percentage_as_ratio),
+    ),
+    _Gauge(
+        "mocop_host_load1",
+        "Current one-minute host load average.",
+        _read("load_1m"),
+    ),
+    _Gauge(
+        "mocop_host_uptime_seconds",
+        "Current host uptime.",
+        _read("uptime_seconds"),
+        "seconds",
+    ),
+    _Gauge(
+        "mocop_host_memory_total_bytes",
+        "Total host memory.",
+        _read("memory_total_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_host_memory_used_bytes",
+        "Used host memory.",
+        _read("memory_used_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_host_swap_total_bytes",
+        "Total host swap.",
+        _read("swap_total_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_host_swap_used_bytes",
+        "Used host swap.",
+        _read("swap_used_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_host_disk_total_bytes",
+        "Total monitored filesystem capacity.",
+        _read("disk_total_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_host_disk_used_bytes",
+        "Used monitored filesystem capacity.",
+        _read("disk_used_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_host_network_receive_bytes_per_second",
+        "Current aggregate network receive rate.",
+        _read("network_rx_bps"),
+        "bytes_per_second",
+    ),
+    _Gauge(
+        "mocop_host_network_transmit_bytes_per_second",
+        "Current aggregate network transmit rate.",
+        _read("network_tx_bps"),
+        "bytes_per_second",
+    ),
+    _Gauge(
+        "mocop_host_disk_read_bytes_per_second",
+        "Current aggregate disk read rate.",
+        _read("disk_read_bps"),
+        "bytes_per_second",
+    ),
+    _Gauge(
+        "mocop_host_disk_write_bytes_per_second",
+        "Current aggregate disk write rate.",
+        _read("disk_write_bps"),
+        "bytes_per_second",
+    ),
+)
+# The 10-second averages are the freshest windows the kernel publishes and
+# behave well under typical scrape intervals.
+_PRESSURE_RESOURCES = ("cpu", "memory", "io")
+_PRESSURE_GAUGES = (
+    _Gauge(
+        "mocop_host_pressure_some_ratio",
+        "Share of the last 10 seconds with at least one task stalled"
+        " on the resource (kernel PSI some avg10).",
+        _read("some_avg10", _percentage_as_ratio),
+    ),
+    _Gauge(
+        "mocop_host_pressure_full_ratio",
+        "Share of the last 10 seconds with all tasks stalled"
+        " on the resource (kernel PSI full avg10).",
+        _read("full_avg10", _percentage_as_ratio),
+    ),
+)
+_GPU_GAUGES = (
+    _Gauge(
+        "mocop_gpu_utilization_ratio",
+        "Current GPU compute utilization as a ratio.",
+        _read("utilization_gpu_pct", _percentage_as_ratio),
+    ),
+    _Gauge(
+        "mocop_gpu_memory_total_bytes",
+        "Total GPU memory.",
+        _read("memory_total_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_gpu_memory_used_bytes",
+        "Used GPU memory.",
+        _read("memory_used_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_gpu_memory_free_bytes",
+        "Free GPU memory.",
+        _read("memory_free_mib", _mib_as_bytes),
+        "bytes",
+    ),
+    _Gauge(
+        "mocop_gpu_temperature_celsius",
+        "Current GPU temperature.",
+        _read("temperature_c"),
+        "celsius",
+    ),
+    _Gauge(
+        "mocop_gpu_power_draw_watts",
+        "Current GPU power draw.",
+        _read("power_draw_w"),
+        "watts",
+    ),
+    _Gauge(
+        "mocop_gpu_power_limit_watts",
+        "Configured GPU power limit.",
+        _read("power_limit_w"),
+        "watts",
+    ),
+    _Gauge(
+        "mocop_gpu_processes",
+        "Current visible GPU compute processes.",
+        _visible_processes,
+    ),
+    _Gauge(
+        "mocop_gpu_process_telemetry_available",
+        "Whether GPU process telemetry is available.",
+        _is_true("processes_available"),
+    ),
+    _Gauge(
+        "mocop_gpu_process_telemetry_sampled",
+        "Whether the latest GPU sample attempted process telemetry.",
+        _is_true("processes_sampled"),
+    ),
+    _Gauge(
+        "mocop_gpu_process_sample_timestamp_seconds",
+        "Unix timestamp of the latest successful GPU process sample.",
+        _read("processes_observed_at", epoch_seconds),
+        "seconds",
+    ),
+    _Gauge(
+        "mocop_gpu_ecc_uncorrected",
+        "Current volatile uncorrected GPU ECC errors.",
+        _within("health", _read("ecc_uncorrected_volatile")),
+    ),
+    _Gauge(
+        "mocop_gpu_retired_pages_pending",
+        "Whether GPU page retirement is pending.",
+        _within("health", _read("retired_pages_pending", _known_boolean)),
+    ),
+    _Gauge(
+        "mocop_gpu_remapped_rows_pending",
+        "Whether GPU row remapping is pending.",
+        _within("health", _read("remapped_rows_pending", _known_boolean)),
+    ),
+    _Gauge(
+        "mocop_gpu_thermal_slowdown",
+        "Whether GPU thermal slowdown is active.",
+        _within("health", _read("thermal_slowdown", _known_boolean)),
+    ),
+    _Gauge(
+        "mocop_gpu_power_brake_slowdown",
+        "Whether GPU power-brake slowdown is active.",
+        _within("health", _read("power_brake_slowdown", _known_boolean)),
+    ),
+)
+
+
+def _gauges(
+    lines: list[str], table: Iterable[_Gauge], records: Sequence[tuple[Labels, Record]]
+) -> None:
+    for gauge in table:
+        _family(
+            lines,
+            gauge.name,
+            gauge.help,
+            [
+                (labels, value)
+                for labels, record in records
+                if (value := gauge.value(record)) is not None
+            ],
+            unit=gauge.unit,
+            metric_type=gauge.metric_type,
+        )
+
+
+def _records(value: object) -> list[Record]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, Mapping)]
+
+
+def _enforce_series_budget(snapshot: Record) -> None:
+    """Refuse an oversized snapshot before allocating its samples.
+
+    A current host contributes fewer than 40 series and a GPU fewer than 20.
+    """
+    servers = snapshot.get("servers")
+    if not isinstance(servers, list):
+        return
     gpu_count = sum(
         len(gpus)
-        for server in servers
-        if isinstance(server, Mapping)
-        and isinstance((gpus := server.get("gpus")), list)
+        for server in _records(servers)
+        if isinstance((gpus := server.get("gpus")), list)
     )
-    # A current host contributes fewer than 40 series and a GPU fewer than 20.
-    # Reject before allocating the much larger sample and line collections.
     estimated_series = 80 + len(servers) * 40 + gpu_count * 20
     if estimated_series > OPENMETRICS_MAX_SERIES:
         raise OpenMetricsLimitError(
@@ -138,266 +595,14 @@ def render_openmetrics(snapshot: Mapping[str, object]) -> bytes:
             f"({estimated_series} > {OPENMETRICS_MAX_SERIES})"
         )
 
-    version = snapshot.get("appVersion")
+
+def _render_hosts(lines: list[str], servers: list[tuple[str, Record]]) -> None:
+    by_host = [((("host", host),), server) for host, server in servers]
     _family(
         lines,
-        "mocop_build_info",
-        "Mocop build information.",
-        [((("version", str(version)),), 1)] if version is not None else [],
-    )
-    _family(
-        lines,
-        "mocop_collection_ready",
-        "Whether at least one scheduler submission batch completed without a collector error.",
+        "mocop_host_info",
+        "Host inventory metadata.",
         [
-            (
-                (),
-                int(
-                    snapshot.get("lastPollCompletedAt") is not None
-                    and snapshot.get("collectorError") is None
-                ),
-            )
-        ],
-    )
-    _family(
-        lines,
-        "mocop_collection_poll_interval_seconds",
-        "Configured global collection cadence.",
-        [((), value)]
-        if (value := _metric(snapshot.get("pollIntervalSeconds"))) is not None
-        else [],
-        unit="seconds",
-    )
-    _family(
-        lines,
-        "mocop_collection_duration_seconds",
-        "Duration of the most recently completed scheduler submission batch.",
-        [((), value)]
-        if (value := _seconds_from_milliseconds(snapshot.get("lastPollDurationMs")))
-        is not None
-        else [],
-        unit="seconds",
-    )
-    _family(
-        lines,
-        "mocop_collection_last_completed_timestamp_seconds",
-        "Unix timestamp of the most recently completed scheduler submission batch.",
-        [((), value)]
-        if (value := epoch_seconds(snapshot.get("lastPollCompletedAt"))) is not None
-        else [],
-        unit="seconds",
-    )
-    _family(
-        lines,
-        "mocop_snapshot_generated_timestamp_seconds",
-        "Unix timestamp when this Mocop snapshot was generated.",
-        [((), value)]
-        if (value := epoch_seconds(snapshot.get("generatedAt"))) is not None
-        else [],
-        unit="seconds",
-    )
-
-    for key, prefix, label in (
-        ("persistence", "mocop_persistence", "history persistence subsystem"),
-        ("notifications", "mocop_notifications", "notification delivery subsystem"),
-    ):
-        component_value = snapshot.get(key)
-        component = component_value if isinstance(component_value, Mapping) else {}
-        _family(
-            lines,
-            f"{prefix}_enabled",
-            f"Whether Mocop's {label} is enabled.",
-            [((), int(component.get("enabled") is True))],
-        )
-        _family(
-            lines,
-            f"{prefix}_healthy",
-            f"Whether Mocop's {label} is healthy.",
-            [((), int(component.get("healthy") is True))],
-        )
-    persistence_value = snapshot.get("persistence")
-    persistence = persistence_value if isinstance(persistence_value, Mapping) else {}
-    notifications_value = snapshot.get("notifications")
-    notifications = (
-        notifications_value if isinstance(notifications_value, Mapping) else {}
-    )
-    for name, help_text, component, key, metric_type in (
-        (
-            "mocop_persistence_queued_writes",
-            "History records waiting for persistence.",
-            persistence,
-            "queuedWrites",
-            "gauge",
-        ),
-        (
-            "mocop_persistence_dropped_writes",
-            "History records dropped since process start.",
-            persistence,
-            "droppedWrites",
-            "counter",
-        ),
-        (
-            "mocop_notifications_queued_deliveries",
-            "Webhook events waiting for delivery.",
-            notifications,
-            "queuedDeliveries",
-            "gauge",
-        ),
-        (
-            "mocop_notifications_dropped_deliveries",
-            "Webhook events dropped since process start.",
-            notifications,
-            "droppedDeliveries",
-            "counter",
-        ),
-    ):
-        _family(
-            lines,
-            name,
-            help_text,
-            [((), value)] if (value := _metric(component.get(key))) is not None else [],
-            metric_type=metric_type,
-        )
-
-    cluster_families = (
-        ("mocop_cluster_servers", "Configured servers.", "servers"),
-        ("mocop_cluster_servers_online", "Currently online servers.", "onlineServers"),
-        (
-            "mocop_cluster_servers_stale",
-            "Servers exposing stale last-known data.",
-            "staleServers",
-        ),
-        (
-            "mocop_cluster_servers_maintenance",
-            "Servers in a maintenance window.",
-            "maintenanceServers",
-        ),
-        ("mocop_cluster_gpus", "GPUs on currently online servers.", "gpus"),
-        ("mocop_cluster_gpus_busy", "Currently busy GPUs.", "busyGpus"),
-        (
-            "mocop_cluster_servers_issue",
-            "Servers with any current issue.",
-            "issueServers",
-        ),
-        (
-            "mocop_cluster_servers_actionable_issue",
-            "Servers with a current issue excluding maintained hosts.",
-            "actionableIssueServers",
-        ),
-        (
-            "mocop_cluster_servers_incident",
-            "Servers with an active incident.",
-            "incidentServers",
-        ),
-        (
-            "mocop_cluster_servers_actionable_incident",
-            "Servers with an active incident excluding maintained hosts.",
-            "actionableIncidentServers",
-        ),
-        ("mocop_cluster_incidents_active", "Raw active incidents.", "activeIncidents"),
-        (
-            "mocop_cluster_incidents_critical",
-            "Raw active critical incidents.",
-            "criticalIncidents",
-        ),
-        (
-            "mocop_cluster_incidents_actionable",
-            "Active incidents excluding maintained hosts.",
-            "actionableIncidents",
-        ),
-        (
-            "mocop_cluster_incidents_actionable_critical",
-            "Active critical incidents excluding maintained hosts.",
-            "actionableCriticalIncidents",
-        ),
-    )
-    for name, help_text, key in cluster_families:
-        _family(
-            lines,
-            name,
-            help_text,
-            [((), value)] if (value := _metric(stats.get(key))) is not None else [],
-        )
-    for name, help_text, key in (
-        (
-            "mocop_cluster_gpu_memory_total_bytes",
-            "Total VRAM on online GPUs.",
-            "memoryTotalMiB",
-        ),
-        (
-            "mocop_cluster_gpu_memory_used_bytes",
-            "Used VRAM on online GPUs.",
-            "memoryUsedMiB",
-        ),
-    ):
-        _family(
-            lines,
-            name,
-            help_text,
-            [((), value)]
-            if (value := _mib_as_bytes(stats.get(key))) is not None
-            else [],
-            unit="bytes",
-        )
-
-    host_samples: dict[str, list[Sample]] = {
-        "info": [],
-        "up": [],
-        "stale": [],
-        "maintenance": [],
-        "polling": [],
-        "failures": [],
-        "incidents": [],
-        "critical_incidents": [],
-        "actionable_incidents": [],
-        "actionable_critical_incidents": [],
-        "latency": [],
-        "transport_retried": [],
-        "cpu": [],
-        "load": [],
-        "uptime": [],
-        "memory_total": [],
-        "memory_used": [],
-        "swap_total": [],
-        "swap_used": [],
-        "disk_total": [],
-        "disk_used": [],
-        "network_rx": [],
-        "network_tx": [],
-        "disk_read": [],
-        "disk_write": [],
-        "pressure_some": [],
-        "pressure_full": [],
-    }
-    gpu_samples: dict[str, list[Sample]] = {
-        "info": [],
-        "utilization": [],
-        "memory_total": [],
-        "memory_used": [],
-        "memory_free": [],
-        "temperature": [],
-        "power_draw": [],
-        "power_limit": [],
-        "processes": [],
-        "processes_available": [],
-        "processes_sampled": [],
-        "processes_observed_at": [],
-        "ecc": [],
-        "retired_pages": [],
-        "remapped_rows": [],
-        "thermal_slowdown": [],
-        "power_brake": [],
-    }
-
-    for raw_server in servers:
-        if not isinstance(raw_server, Mapping):
-            continue
-        host = raw_server.get("host")
-        if not isinstance(host, str):
-            continue
-        host_labels = (("host", host),)
-        group = raw_server.get("group")
-        host_samples["info"].append(
             (
                 (
                     ("host", host),
@@ -405,375 +610,87 @@ def render_openmetrics(snapshot: Mapping[str, object]) -> bytes:
                 ),
                 1,
             )
-        )
-        online = raw_server.get("status") == "online"
-        stale = bool(raw_server.get("stale"))
-        host_samples["up"].append((host_labels, int(online)))
-        host_samples["stale"].append((host_labels, int(stale)))
-        host_samples["maintenance"].append(
-            (host_labels, int(raw_server.get("maintenance") is not None))
-        )
-        host_samples["polling"].append(
-            (host_labels, int(bool(raw_server.get("polling"))))
-        )
-        _append_optional(
-            host_samples["failures"], host_labels, raw_server.get("consecutiveFailures")
-        )
-        incidents = raw_server.get("incidents")
-        incidents = incidents if isinstance(incidents, Mapping) else {}
-        for sample_key, field in (
-            ("incidents", "active"),
-            ("critical_incidents", "critical"),
-            ("actionable_incidents", "actionable"),
-            ("actionable_critical_incidents", "actionableCritical"),
-        ):
-            _append_optional(
-                host_samples[sample_key], host_labels, incidents.get(field)
+            for host, server in servers
+            for group in (server.get("group"),)
+        ],
+    )
+    _gauges(lines, _HOST_GAUGES, by_host)
+    systems = [
+        (labels, _mapping(server.get("system")))
+        for labels, server in by_host
+        if _is_current(server)
+    ]
+    _gauges(lines, _SYSTEM_GAUGES, systems)
+    _gauges(
+        lines,
+        _PRESSURE_GAUGES,
+        [
+            (
+                (*labels, ("resource", resource)),
+                _mapping(_mapping(system.get("pressure")).get(resource)),
             )
-        latency = _seconds_from_milliseconds(raw_server.get("latencyMs"))
-        if latency is not None:
-            host_samples["latency"].append((host_labels, latency))
-        host_samples["transport_retried"].append(
-            (host_labels, int(bool(raw_server.get("transportRetried"))))
-        )
+            for labels, system in systems
+            for resource in _PRESSURE_RESOURCES
+        ],
+    )
 
-        if not online or stale:
+
+def _render_gpus(lines: list[str], servers: list[tuple[str, Record]]) -> None:
+    gpus: list[tuple[Labels, Record]] = []
+    for host, server in servers:
+        if not _is_current(server):
             continue
-
-        system = raw_server.get("system")
-        if isinstance(system, Mapping):
-            _append_ratio(host_samples["cpu"], host_labels, system.get("cpu_usage_pct"))
-            _append_optional(host_samples["load"], host_labels, system.get("load_1m"))
-            _append_optional(
-                host_samples["uptime"], host_labels, system.get("uptime_seconds")
-            )
-            for sample_key, field in (
-                ("memory_total", "memory_total_mib"),
-                ("memory_used", "memory_used_mib"),
-                ("swap_total", "swap_total_mib"),
-                ("swap_used", "swap_used_mib"),
-                ("disk_total", "disk_total_mib"),
-                ("disk_used", "disk_used_mib"),
-            ):
-                _append_bytes(host_samples[sample_key], host_labels, system.get(field))
-            for sample_key, field in (
-                ("network_rx", "network_rx_bps"),
-                ("network_tx", "network_tx_bps"),
-                ("disk_read", "disk_read_bps"),
-                ("disk_write", "disk_write_bps"),
-            ):
-                _append_optional(
-                    host_samples[sample_key], host_labels, system.get(field)
-                )
-            pressure = system.get("pressure")
-            if isinstance(pressure, Mapping):
-                # The 10-second averages are the freshest windows the kernel
-                # publishes and behave well under typical scrape intervals.
-                for psi_resource in ("cpu", "memory", "io"):
-                    sample = pressure.get(psi_resource)
-                    if not isinstance(sample, Mapping):
-                        continue
-                    psi_labels = (("host", host), ("resource", psi_resource))
-                    _append_ratio(
-                        host_samples["pressure_some"],
-                        psi_labels,
-                        sample.get("some_avg10"),
-                    )
-                    _append_ratio(
-                        host_samples["pressure_full"],
-                        psi_labels,
-                        sample.get("full_avg10"),
-                    )
-
-        raw_gpus = raw_server.get("gpus")
-        if not isinstance(raw_gpus, list):
-            continue
-        for gpu in raw_gpus:
-            if not isinstance(gpu, Mapping):
-                continue
-            index = gpu.get("index")
-            uuid = gpu.get("uuid")
-            if (
-                not isinstance(index, int)
-                or isinstance(index, bool)
-                or not isinstance(uuid, str)
-            ):
-                continue
-            labels = (("host", host), ("index", str(index)), ("uuid", uuid))
-            health = gpu.get("health")
-            health = health if isinstance(health, Mapping) else {}
-            gpu_samples["info"].append(
+        for gpu in _records(server.get("gpus")):
+            index, uuid = gpu.get("index"), gpu.get("uuid")
+            if is_integer(index) and isinstance(uuid, str):
+                labels = (("host", host), ("index", str(index)), ("uuid", uuid))
+                gpus.append((labels, gpu))
+    _family(
+        lines,
+        "mocop_gpu_info",
+        "Current GPU inventory metadata.",
+        [
+            (
                 (
+                    *labels,
+                    ("model", str(gpu.get("name") or "")),
+                    ("driver", str(gpu.get("driver_version") or "")),
                     (
-                        *labels,
-                        ("model", str(gpu.get("name") or "")),
-                        ("driver", str(gpu.get("driver_version") or "")),
-                        ("mig_mode", str(health.get("mig_mode") or "unknown")),
+                        "mig_mode",
+                        str(_mapping(gpu.get("health")).get("mig_mode") or "unknown"),
                     ),
-                    1,
-                )
+                ),
+                1,
             )
-            _append_ratio(
-                gpu_samples["utilization"], labels, gpu.get("utilization_gpu_pct")
-            )
-            for sample_key, field in (
-                ("memory_total", "memory_total_mib"),
-                ("memory_used", "memory_used_mib"),
-                ("memory_free", "memory_free_mib"),
-            ):
-                _append_bytes(gpu_samples[sample_key], labels, gpu.get(field))
-            for sample_key, field in (
-                ("temperature", "temperature_c"),
-                ("power_draw", "power_draw_w"),
-                ("power_limit", "power_limit_w"),
-            ):
-                _append_optional(gpu_samples[sample_key], labels, gpu.get(field))
-            processes = gpu.get("processes")
-            if gpu.get("processes_available") is True and isinstance(processes, list):
-                gpu_samples["processes"].append((labels, len(processes)))
-            gpu_samples["processes_available"].append(
-                (labels, int(gpu.get("processes_available") is True))
-            )
-            gpu_samples["processes_sampled"].append(
-                (labels, int(gpu.get("processes_sampled") is True))
-            )
-            if (
-                process_timestamp := epoch_seconds(gpu.get("processes_observed_at"))
-            ) is not None:
-                gpu_samples["processes_observed_at"].append((labels, process_timestamp))
-            _append_optional(
-                gpu_samples["ecc"], labels, health.get("ecc_uncorrected_volatile")
-            )
-            for sample_key, field in (
-                ("retired_pages", "retired_pages_pending"),
-                ("remapped_rows", "remapped_rows_pending"),
-                ("thermal_slowdown", "thermal_slowdown"),
-                ("power_brake", "power_brake_slowdown"),
-            ):
-                value = health.get(field)
-                if isinstance(value, bool):
-                    gpu_samples[sample_key].append((labels, int(value)))
-
-    host_definitions = (
-        ("info", "mocop_host_info", "Host inventory metadata.", None),
-        ("up", "mocop_host_up", "Whether the most recent host probe succeeded.", None),
-        (
-            "stale",
-            "mocop_host_stale",
-            "Whether host resources are last-known stale data.",
-            None,
-        ),
-        (
-            "maintenance",
-            "mocop_host_maintenance",
-            "Whether the host is in a maintenance window.",
-            None,
-        ),
-        (
-            "polling",
-            "mocop_host_polling",
-            "Whether a probe is currently running for the host.",
-            None,
-        ),
-        (
-            "failures",
-            "mocop_host_consecutive_failures",
-            "Consecutive failed probes for the host.",
-            None,
-        ),
-        (
-            "incidents",
-            "mocop_host_incidents_active",
-            "Raw active incidents for the host.",
-            None,
-        ),
-        (
-            "critical_incidents",
-            "mocop_host_incidents_critical",
-            "Raw active critical incidents for the host.",
-            None,
-        ),
-        (
-            "actionable_incidents",
-            "mocop_host_incidents_actionable",
-            "Active incidents for the host excluding maintenance silence.",
-            None,
-        ),
-        (
-            "actionable_critical_incidents",
-            "mocop_host_incidents_actionable_critical",
-            "Active critical incidents for the host excluding maintenance silence.",
-            None,
-        ),
-        (
-            "latency",
-            "mocop_host_probe_latency_seconds",
-            "Duration of the most recent host probe attempt.",
-            "seconds",
-        ),
-        (
-            "transport_retried",
-            "mocop_host_probe_transport_retried",
-            "Whether the most recent probe retried a stale SSH transport.",
-            None,
-        ),
-        (
-            "cpu",
-            "mocop_host_cpu_utilization_ratio",
-            "Current host CPU utilization as a ratio.",
-            None,
-        ),
-        ("load", "mocop_host_load1", "Current one-minute host load average.", None),
-        ("uptime", "mocop_host_uptime_seconds", "Current host uptime.", "seconds"),
-        (
-            "memory_total",
-            "mocop_host_memory_total_bytes",
-            "Total host memory.",
-            "bytes",
-        ),
-        ("memory_used", "mocop_host_memory_used_bytes", "Used host memory.", "bytes"),
-        ("swap_total", "mocop_host_swap_total_bytes", "Total host swap.", "bytes"),
-        ("swap_used", "mocop_host_swap_used_bytes", "Used host swap.", "bytes"),
-        (
-            "disk_total",
-            "mocop_host_disk_total_bytes",
-            "Total monitored filesystem capacity.",
-            "bytes",
-        ),
-        (
-            "disk_used",
-            "mocop_host_disk_used_bytes",
-            "Used monitored filesystem capacity.",
-            "bytes",
-        ),
-        (
-            "network_rx",
-            "mocop_host_network_receive_bytes_per_second",
-            "Current aggregate network receive rate.",
-            "bytes_per_second",
-        ),
-        (
-            "network_tx",
-            "mocop_host_network_transmit_bytes_per_second",
-            "Current aggregate network transmit rate.",
-            "bytes_per_second",
-        ),
-        (
-            "disk_read",
-            "mocop_host_disk_read_bytes_per_second",
-            "Current aggregate disk read rate.",
-            "bytes_per_second",
-        ),
-        (
-            "disk_write",
-            "mocop_host_disk_write_bytes_per_second",
-            "Current aggregate disk write rate.",
-            "bytes_per_second",
-        ),
-        (
-            "pressure_some",
-            "mocop_host_pressure_some_ratio",
-            "Share of the last 10 seconds with at least one task stalled"
-            " on the resource (kernel PSI some avg10).",
-            None,
-        ),
-        (
-            "pressure_full",
-            "mocop_host_pressure_full_ratio",
-            "Share of the last 10 seconds with all tasks stalled"
-            " on the resource (kernel PSI full avg10).",
-            None,
-        ),
+            for labels, gpu in gpus
+        ],
     )
-    for key, name, help_text, unit in host_definitions:
-        _family(lines, name, help_text, host_samples[key], unit=unit)
+    _gauges(lines, _GPU_GAUGES, gpus)
 
-    gpu_definitions = (
-        ("info", "mocop_gpu_info", "Current GPU inventory metadata.", None),
-        (
-            "utilization",
-            "mocop_gpu_utilization_ratio",
-            "Current GPU compute utilization as a ratio.",
-            None,
-        ),
-        ("memory_total", "mocop_gpu_memory_total_bytes", "Total GPU memory.", "bytes"),
-        ("memory_used", "mocop_gpu_memory_used_bytes", "Used GPU memory.", "bytes"),
-        ("memory_free", "mocop_gpu_memory_free_bytes", "Free GPU memory.", "bytes"),
-        (
-            "temperature",
-            "mocop_gpu_temperature_celsius",
-            "Current GPU temperature.",
-            "celsius",
-        ),
-        (
-            "power_draw",
-            "mocop_gpu_power_draw_watts",
-            "Current GPU power draw.",
-            "watts",
-        ),
-        (
-            "power_limit",
-            "mocop_gpu_power_limit_watts",
-            "Configured GPU power limit.",
-            "watts",
-        ),
-        (
-            "processes",
-            "mocop_gpu_processes",
-            "Current visible GPU compute processes.",
-            None,
-        ),
-        (
-            "processes_available",
-            "mocop_gpu_process_telemetry_available",
-            "Whether GPU process telemetry is available.",
-            None,
-        ),
-        (
-            "processes_sampled",
-            "mocop_gpu_process_telemetry_sampled",
-            "Whether the latest GPU sample attempted process telemetry.",
-            None,
-        ),
-        (
-            "processes_observed_at",
-            "mocop_gpu_process_sample_timestamp_seconds",
-            "Unix timestamp of the latest successful GPU process sample.",
-            "seconds",
-        ),
-        (
-            "ecc",
-            "mocop_gpu_ecc_uncorrected",
-            "Current volatile uncorrected GPU ECC errors.",
-            None,
-        ),
-        (
-            "retired_pages",
-            "mocop_gpu_retired_pages_pending",
-            "Whether GPU page retirement is pending.",
-            None,
-        ),
-        (
-            "remapped_rows",
-            "mocop_gpu_remapped_rows_pending",
-            "Whether GPU row remapping is pending.",
-            None,
-        ),
-        (
-            "thermal_slowdown",
-            "mocop_gpu_thermal_slowdown",
-            "Whether GPU thermal slowdown is active.",
-            None,
-        ),
-        (
-            "power_brake",
-            "mocop_gpu_power_brake_slowdown",
-            "Whether GPU power-brake slowdown is active.",
-            None,
-        ),
+
+def _is_current(server: Record) -> bool:
+    return server.get("status") == "online" and not server.get("stale")
+
+
+def render_openmetrics(snapshot: Record) -> bytes:
+    """Render one immutable state snapshot as an OpenMetrics 1.0 exposition."""
+    _enforce_series_budget(snapshot)
+    lines: list[str] = []
+    version = snapshot.get("appVersion")
+    _family(
+        lines,
+        "mocop_build_info",
+        "Mocop build information.",
+        [((("version", str(version)),), 1)] if version is not None else [],
     )
-    for key, name, help_text, unit in gpu_definitions:
-        _family(lines, name, help_text, gpu_samples[key], unit=unit)
-
+    _gauges(lines, _SNAPSHOT_GAUGES, [((), snapshot)])
+    _gauges(lines, _CLUSTER_GAUGES, [((), _mapping(snapshot.get("stats")))])
+    servers = [
+        (host, server)
+        for server in _records(snapshot.get("servers"))
+        if isinstance((host := server.get("host")), str)
+    ]
+    _render_hosts(lines, servers)
+    _render_gpus(lines, servers)
     lines.append("# EOF")
     return ("\n".join(lines) + "\n").encode("utf-8")
