@@ -74,6 +74,9 @@ All notable changes are documented here. This project follows Semantic Versionin
 
 ### Fixed
 
+- A history write that violates a SQLite constraint or still exceeds the
+  size limit after pruning no longer discards valid writes queued beside it.
+  `droppedWrites` counts only the items lost.
 - A probe whose connection the server closes before the key exchange retries
   once over a fresh connection within the same probe timeout. Each such drop
   opened a connectivity alert for 30 seconds, although the next connection

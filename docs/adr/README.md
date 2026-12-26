@@ -45,3 +45,4 @@ for status and superseding rules.
 | [0035](0035-dashboard-pages-and-token-styles.md) | Accepted | Dashboard pages by question and token-only visual styles |
 | [0036](0036-release-gpu-cutoff-after-clock-jump.md) | Accepted | Release a GPU cutoff that a clock jump left in the future |
 | [0037](0037-pace-and-compress-the-event-stream.md) | Accepted | At most one snapshot per second to each client, in one gzip stream |
+| [0038](0038-isolate-rejected-history-writes.md) | Proposed | Isolate rejected history writes |

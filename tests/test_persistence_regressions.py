@@ -35,6 +35,7 @@ from .test_persistence import (
     gpu_point,
     history_point,
     incident_event,
+    process_event,
     utc_text,
 )
 
@@ -514,6 +515,153 @@ class PersistenceRegressionTests(unittest.TestCase):
         store.record_history("gpu-01", history_point(utc_text(self.now), 20))
         self.assertTrue(store.flush())
         self.assertEqual(store.load(20, 20).history["gpu-01"][0]["cpuUsagePct"], 20)
+
+    def test_constraint_rejects_whole_item_and_spares_its_neighbors(self) -> None:
+        now = datetime(2026, 3, 1, tzinfo=timezone.utc)
+        stamp = utc_text(now)
+        with mock.patch.object(SqliteTelemetryPersistence, "_now", return_value=now):
+            store, release = self.gated_writer()
+            store.record_history("first", history_point(stamp, 10))
+            store.record_history("missing-time", {"cpuUsagePct": 20})
+            # The first point has already changed the raw and hourly tables
+            # when the second point violates the required device index.
+            store.record_gpu_telemetry(
+                "bad",
+                (gpu_point(stamp, 40), dict(gpu_point(stamp, 60), index=None)),
+                (),
+            )
+            store.record_gpu_telemetry("last", (gpu_point(stamp, 70),), ())
+            release.set()
+            self.assertFalse(store.flush())
+            self.assertTrue(store.flush())
+            store.close()
+
+        self.assertEqual(store.status()["droppedWrites"], 2)
+        self.assertEqual(store.status()["writtenRecords"], 2)
+        self.assertEqual(store.status()["lastError"], "history database write failed")
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(
+                db.execute("SELECT host FROM history").fetchall(), [("first",)]
+            )
+            self.assertEqual(
+                db.execute("SELECT host FROM gpu_history").fetchall(), [("last",)]
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT host, samples, utilization_sum FROM gpu_hourly"
+                ).fetchall(),
+                [("last", 1, 70)],
+            )
+
+    def test_missing_metadata_and_constraint_count_each_loss_once(self) -> None:
+        with mock.patch.object(
+            SqliteTelemetryPersistence, "_migrate_companions", return_value=False
+        ):
+            store, release = self.gated_writer()
+        standing = store.status()["lastError"]
+        stamp = "2026-03-01T00:00:00Z"
+        store.record_gpu_telemetry("gpu-01", (), (process_event(stamp, "GPU-1", 42),))
+        store.record_history("missing-time", {})
+        store.record_history("valid", history_point(stamp, 10))
+        release.set()
+        self.assertFalse(store.flush())
+        self.assertTrue(store.flush())
+        self.assertEqual(store.status()["droppedWrites"], 2)
+        self.assertEqual(store.status()["writtenRecords"], 1)
+        self.assertIsNotNone(standing)
+        self.assertEqual(store.status()["lastError"], standing)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(
+                db.execute("SELECT host FROM history").fetchall(), [("valid",)]
+            )
+
+    def test_deferred_constraint_at_commit_rejects_the_batch(self) -> None:
+        store = self.store()
+        point = history_point("2026-03-01T00:00:00Z", 10)
+        writes = (_HistoryWrite("valid", point), _HistoryWrite("invalid", point))
+        with closing(store._connect()) as db:
+            # Both inserts succeed. The failure occurs only at COMMIT, so
+            # the writer has no evidence that the last item was responsible.
+            db.executescript(
+                """
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                CREATE TABLE child(id REFERENCES parent(id)
+                    DEFERRABLE INITIALLY DEFERRED);
+                CREATE TRIGGER deferred_check AFTER INSERT ON history
+                WHEN NEW.host = 'invalid'
+                BEGIN INSERT INTO child VALUES(1); END;
+                """
+            )
+            # Force the same commit error during recovery. Releasing a
+            # savepoint must not have made the first valid row durable.
+            for prefix in ((), (_HistoryWrite("missing-time", {}),)):
+                with self.subTest(recovery=bool(prefix)):
+                    self.assertFalse(store._commit_batch(db, prefix + writes))
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM history").fetchone(), (0,)
+                    )
+        self.assertEqual(store.status()["droppedWrites"], 5)
+        self.assertEqual(store.status()["writtenRecords"], 0)
+
+    def test_repeated_constraints_do_not_replay_the_prefix_for_each_loss(self) -> None:
+        store = self.store()
+        stamp = "2026-03-01T00:00:00Z"
+        writes = tuple(
+            _HistoryWrite(str(i), history_point(stamp, 10) if i < 8 else {})
+            for i in range(16)
+        )
+        with (
+            closing(store._connect()) as db,
+            mock.patch.object(store, "_write", wraps=store._write) as write,
+        ):
+            self.assertFalse(store._commit_batch(db, writes))
+            self.assertLessEqual(write.call_count, 2 * len(writes))
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM history").fetchone(), (8,)
+            )
+        self.assertEqual(store.status()["droppedWrites"], 8)
+
+    def test_full_database_retries_once_and_spares_smaller_writes(self) -> None:
+        self.config = replace(self.config, max_bytes=131_072)
+        now = datetime(2026, 3, 1, tzinfo=timezone.utc)
+        stamp = utc_text(now)
+        with mock.patch.object(SqliteTelemetryPersistence, "_now", return_value=now):
+            store, release = self.gated_writer()
+            store.record_gpu_telemetry("gpu-01", (gpu_point(stamp, 20),), ())
+            # One queue item cannot fit even in an otherwise empty database.
+            events = tuple(
+                dict(process_event(stamp, "GPU-1", pid), name="x" * 256)
+                for pid in range(1, 513)
+            )
+            store.record_gpu_telemetry("gpu-01", (), events)
+            store.record_gpu_telemetry("gpu-01", (gpu_point(stamp, 80),), ())
+            with mock.patch.object(
+                store, "_prune_batch", wraps=store._prune_batch
+            ) as prune:
+                release.set()
+                self.assertFalse(store.flush())
+                self.assertTrue(store.flush())
+                prune.assert_called_once()
+            store.close()
+
+        self.assertEqual(store.status()["droppedWrites"], 1)
+        self.assertEqual(store.status()["writtenRecords"], 2)
+        self.assertLessEqual(self.path.stat().st_size, self.config.max_bytes)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM process_events").fetchone(), (0,)
+            )
+            self.assertEqual(
+                db.execute("SELECT utilization_gpu_pct FROM gpu_history").fetchall(),
+                [(80,)],
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT samples, utilization_sum FROM gpu_hourly"
+                ).fetchall(),
+                [(1, 80)],
+            )
 
     def test_persistence_drops_failed_batch_counts_writes_and_rolls_back(self) -> None:
         store, release = self.gated_writer()

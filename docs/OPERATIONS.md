@@ -203,12 +203,19 @@ deletion, even when only some companion tables exist. It can delete raw rows
 before inserting the archive so the archive can reuse pages at the size cap.
 An archive failure rolls back raw deletion and the expiry cutoff together.
 
+When a write violates a SQLite constraint, the writer drops that queue item
+and keeps the other items in order. If the database fills, the writer first
+prunes expired records and retries once. It then drops each item that still
+cannot fit. A failed recovery prune, commit failure or other database error
+still loses the batch. Check `persistence.lastError` and available space
+before raising `persistence.max_bytes`.
+
 `flush()` waits for preceding queue items and returns false for any lost write
 since the previous completed flush, including a loss completed before the call.
 A completed flush acknowledges those losses; a timeout does not. A subsequent
 flush can succeed after new writes commit. `droppedWrites` counts lost queue
-items, including each item in a failed transaction and writes admitted before a
-writer connection failure; it does not count failed batches or barrier requests.
+items once, including writes admitted before a writer connection failure.
+A rollback followed by a successful retry adds no losses.
 A writer failure drains the queue and wakes waiting flushes with failure.
 The queue and counters are in memory: an abrupt process kill can lose unflushed
 writes, so only committed rows survive restart.

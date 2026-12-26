@@ -243,6 +243,10 @@ inside the window ([ADR-0029](adr/0029-process-inventory-observation-gaps.md)). 
 is disabled by default. When enabled, a dedicated writer stores successful trend points, GPU
 samples, process transitions, and incident transitions in SQLite; collection threads
 only attempt bounded, non-blocking queue insertions.
+The writer commits the surviving queue items together after an individual
+write violates a constraint or runs out of space.
+[ADR-0038](adr/0038-isolate-rejected-history-writes.md) describes retry order
+and the errors that still roll back a whole batch.
 Startup restores bounded history and transition context, not stale current resource
 state. Restored data for hosts outside the active configuration is discarded on
 inventory initialization. Retention and database page limits are configuration bounds.
