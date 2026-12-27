@@ -63,6 +63,11 @@ re-run of the runtime profile against the current tree.
   compact immutable records. Optional SQLite persistence receives non-blocking inserts
   through a bounded queue and batches writes on one dedicated thread; when persistence
   is disabled, collection performs no persistence serialization or write call.
+  Healthy batches use no savepoints. After a constraint violation the writer
+  uses savepoints to avoid replaying earlier rows for each invalid item.
+  Repeated size failures can still replay the surviving prefix of the
+  128-item batch. Exercise both paths with
+  `python3 -m unittest tests.test_persistence_regressions -v`.
 - Before `df` and any NVIDIA command, one `awk` reads `/proc/<pid>/comm` for every
   process and opens `stat` and `status` only for processes named `nvidia-smi` or
   `df`. A stuck one (state D, at least ten seconds old) costs a one-second recheck

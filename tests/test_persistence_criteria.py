@@ -200,6 +200,31 @@ class PersistenceCriteriaTests(unittest.TestCase):
             backend.load(20, 20).open_incidents[0].condition.critical_at, 0
         )
 
+    def test_failed_item_cannot_publish_uncommitted_criteria(self):
+        backend = self.backend()
+        self.state(backend, 95, (self.event,))
+        self.assertTrue(backend.flush())
+        # Preparing this event changes the cached criterion before the SQL
+        # constraint rejects its severity. A valid update must still reach SQL.
+        invalid = replace(
+            self.event,
+            event_id=2,
+            condition=replace(self.event.condition, severity="invalid", critical_at=80),
+        )
+        # Exercise both the first rollback and the savepoint on replay.
+        bad = _IncidentStateWrite(self.host, (invalid,), ())
+        writes = (
+            bad,
+            bad,
+            _IncidentStateWrite(self.host, (), ((self.key, 80),)),
+        )
+        with closing(backend._connect()) as db:
+            self.assertFalse(backend._commit_batch(db, writes))
+        self.assertEqual(backend.status()["droppedWrites"], 2)
+        self.assertEqual(
+            backend.load(20, 20).open_incidents[0].condition.critical_at, 80
+        )
+
     def test_persistence_restore_critical_current_database_adds_lookup_index(self):
         backend = self.backend()
         self.state(backend, 95, (self.event,))
